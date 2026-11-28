@@ -1,0 +1,407 @@
+"""CR-HARDENING-GATE probes (Phase 0, 2026-11-29) — expected-failure record of the audit.
+
+Provenance: the audit's own probe drafts were not available on disk, so each probe
+below was RE-DERIVED against unmodified HEAD 2e584a2 by reading the cited source and
+confirming the mechanism by hand. Each ``xfail(strict=True)`` test asserts the POST-FIX
+contract and fails today for the stated mechanism; the strict marker makes a silent
+"accidentally passing" state impossible — when a fix PR lands, the strict xfail ERRORS
+and that PR must flip the marker to a plain regression test (and record a mutation
+probe per FIX-PROTOCOL STAGE 4). Controls are plain tests that must keep passing
+today and after every fix: a guard is only correct if it also fails to fire where it
+should not.
+
+Probes and their mechanisms (all source-confirmed on 2e584a2):
+
+1.  npm alias loses its target version before SQG004 — manifests.parse_package_json
+    stores the raw ``npm:<target>@<range>`` spec as the version (manifests.py:153) and
+    vulns._pinned_deps drops any value failing _EXACT_SEMVER (vulns.py:186), so an
+    advisory-bearing alias never reaches OSV.
+2.  The lowercase-colon rule hides real secrets — _NAMESPACED_ID inside
+    _looks_nonsecret_value (secrets.py:250) suppresses ANY credential-named assignment
+    whose value is lowercase-with-colons, regardless of secret shape.
+3.  An OSV outage is indistinguishable from a clean bill — query_osv_batch returns
+    None per pin on outage and check_vulnerabilities merges None with [] at
+    vulns.py:626; the rule row stays "ran" and the gate reports CLEAN.
+4.  A license-registry outage is silent the same way — fetch_license returns None on
+    any HTTP failure (licenses.py:104-107) and the consumer continues past it
+    (licenses.py:214-216); the scan still reports CLEAN.
+5.  The gate ignores non-conclusive rule rows — gate._has_incomplete_failure
+    hardcodes ("errored", "timed_out") (gate.py:57-59) instead of coverage's own
+    _CONCLUSIVE registry (coverage.py:44), so "partial" and "not_run_disabled" rows
+    with zero findings still yield CLEAN (live instance: disabling the secret scanner).
+6.  A malformed lockfile reads as a valid empty one — extract_pinned_lockfile swallows
+    parse errors into [] (manifests.py:477) with no unresolved/partial signal, so
+    SQG004 reports "ran" over a file it never read.
+7.  SAST findings carry raw line content into logs/persistence — sast.py:150-151 embed
+    ``content.strip()`` in message and evidence unredacted, and worker.py:285 logs the
+    message, so a credential on a SAST-flagged line leaks even though SQG002's own
+    findings are redacted.
+
+All canary values below are synthetic (invented for these tests); AKIAIOSFODNN7REALKEY
+is the repo's existing documented-example key (test_scan.py).
+"""
+
+import json
+
+import pytest
+
+from app.config import settings
+from app.gate import GateInput, Verdict, decide
+from app.scan import run_scan
+
+# A synthetic high-entropy credential body. Only _NAMESPACED_ID suppresses the
+# probe-2 value today (it is not a URL/env-ref/slug/reverse-DNS, has no
+# nonsecret word, and its entropy clears the 2.7 bits/char floor) — which is
+# what makes the probe single-attribution.
+CANARY_SECRET = "ks93hw2mfb30xqz5va8lk4"
+
+# Minimal OSV advisory record: survives _is_informational (no informational mark)
+# and carries an id so a finding can be built.
+_OSV_ADVISORY = {"id": "GHSA-0000-test-probe", "affected": [], "database_specific": {}}
+
+
+def _clean_stubs(recorded_pins=None):
+    """Offline stubs every probe/ control uses: registry exists, no vulns, MIT."""
+    recorded = recorded_pins if recorded_pins is not None else []
+
+    async def exists(_ecosystem, _name, _client=None):
+        from app.registries import Existence
+
+        return Existence.EXISTS
+
+    async def batch(pins, _client=None):
+        recorded.extend(pins)
+        return {p: [] for p in pins}
+
+    async def license(_ecosystem, _name, _client=None):
+        return "MIT"
+
+    return {"check_exists": exists, "query_batch": batch, "fetch_license": license}
+
+
+# --- probe 1: npm alias loses its target version before SQG004 --------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 1): parse_package_json keeps the raw "
+    "npm:typescript@7.0.2 spec as the version and _EXACT_SEMVER drops it, so the "
+    "alias pin never reaches OSV (manifests.py:153 + vulns.py:186). Flip to a "
+    "plain test when the alias parser returns target + version.",
+)
+@pytest.mark.asyncio
+async def test_probe_alias_pin_reaches_osv_with_target_and_version():
+    recorded_pins: list = []
+    files = {
+        "package.json": json.dumps({"dependencies": {"typescript-7": "npm:typescript@7.0.2"}})
+    }
+
+    async def batch(pins, _client=None):
+        recorded_pins.extend(pins)
+        return {p: [_OSV_ADVISORY] for p in pins}
+
+    stubs = _clean_stubs()
+    stubs["query_batch"] = batch
+    result = await run_scan(files, overrides=stubs)
+
+    # The alias target + version must be queried and produce a finding. Today the
+    # pin list is EMPTY (dropped before OSV), which is the mechanism under probe.
+    assert ("npm", "typescript", "7.0.2") in recorded_pins, (
+        f"alias pin never queried; queried={recorded_pins!r}"
+    )
+    assert any(f["rule_id"] == "SQG004" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_control_direct_pin_still_reaches_osv():
+    """Negative control for probe 1: a plain exact pin must keep producing a
+    finding — the alias fix must not break the ordinary channel."""
+    recorded_pins: list = []
+    files = {"package.json": json.dumps({"dependencies": {"typescript": "7.0.2"}})}
+
+    async def batch(pins, _client=None):
+        recorded_pins.extend(pins)
+        return {p: [_OSV_ADVISORY] for p in pins}
+
+    stubs = _clean_stubs()
+    stubs["query_batch"] = batch
+    result = await run_scan(files, overrides=stubs)
+
+    assert ("npm", "typescript", "7.0.2") in recorded_pins
+    assert any(f["rule_id"] == "SQG004" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_control_alias_label_is_never_queried_as_a_package():
+    """Keeper for the PR #47 fix: the alias LABEL (typescript-7) must stay silent —
+    no existence query against it, no SQG001 hallucinated-package finding."""
+    recorded_names: list = []
+    files = {
+        "package.json": json.dumps({"dependencies": {"typescript-7": "npm:typescript@7.0.2"}})
+    }
+
+    async def exists(ecosystem, name, _client=None):
+        recorded_names.append(name)
+        from app.registries import Existence
+
+        return Existence.EXISTS
+
+    stubs = _clean_stubs()
+    stubs["check_exists"] = exists
+    result = await run_scan(files, overrides=stubs)
+
+    assert "typescript-7" not in recorded_names
+    assert not any(f["rule_id"] == "SQG001" for f in result["findings"])
+
+
+# --- probe 2: the lowercase-colon rule hides real secrets --------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 1): _NAMESPACED_ID in "
+    "_looks_nonsecret_value (secrets.py:250) suppresses any credential-named "
+    "assignment whose value is lowercase-with-colons, whatever its entropy. Flip "
+    "when the suppression carries assignment-name context / narrowed semantics.",
+)
+@pytest.mark.asyncio
+async def test_probe_colon_separated_credential_is_still_surfaced():
+    files = {"app/auth.py": f'db_password = "primary:{CANARY_SECRET}"\n'}
+    result = await run_scan(files)
+
+    sqg002 = [f for f in result["findings"] if f["rule_id"] == "SQG002"]
+    assert sqg002, "colon-shaped real credential suppressed by _NAMESPACED_ID"
+    # And the surfaced finding must not echo the raw secret (same bar SQG002's
+    # CERTAIN tier already meets).
+    assert CANARY_SECRET not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_control_cache_key_reference_stays_suppressed():
+    """Keeper for the original scan #38 case: a namespaced cache-key reference
+    (`wikipedia_enterprise:access_token`) is a storage location, not a secret —
+    it must STAY suppressed after the fix."""
+    files = {"app/cache.py": 'REDIS_TOKEN_KEY = "wikipedia_enterprise:access_token"\n'}
+    result = await run_scan(files)
+    assert not any(f["rule_id"] == "SQG002" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_control_sequential_placeholder_stays_suppressed():
+    files = {"app/dev.py": 'password = "1234567890"\n'}
+    result = await run_scan(files)
+    assert not any(f["rule_id"] == "SQG002" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_control_certain_tier_unaffected_by_value_checks():
+    """Distinctive tokens (AKIA…) never consult the value-level nonsecret checks —
+    pin that whatever changes in _looks_nonsecret_value keeps the CERTAIN tier."""
+    files = {"app/config.py": 'AWS_KEY = "AKIAIOSFODNN7REALKEY"\n'}
+    result = await run_scan(files)
+    sqg002 = [f for f in result["findings"] if f["rule_id"] == "SQG002"]
+    assert sqg002
+    assert not any(f.get("block_eligible") is False for f in sqg002)
+
+
+# --- probe 3: an OSV outage is indistinguishable from clean ------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 2): query_osv_batch returns None per pin on "
+    "outage and check_vulnerabilities treats None like [] (vulns.py:626), so the "
+    "rule row stays 'ran' and the verdict reports CLEAN. Flip when provider "
+    "outcomes propagate through coverage.",
+)
+@pytest.mark.asyncio
+async def test_probe_osv_outage_is_not_reported_clean():
+    files = {"package.json": json.dumps({"dependencies": {"typescript": "7.0.2"}})}
+
+    async def outage(pins, _client=None):
+        # Exactly the shape query_osv_batch returns when OSV is unreachable.
+        return {p: None for p in pins}
+
+    stubs = _clean_stubs()
+    stubs["query_batch"] = outage
+    result = await run_scan(files, overrides=stubs)
+
+    assert result["verdict"] == "UNVERIFIED", (
+        f"OSV outage reported as {result['verdict']}; SQG004 row: "
+        f"{[r for r in result['coverage']['rules'] if r['rule_id'] == 'SQG004']}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_control_genuinely_clean_osv_answer_still_clean():
+    """Negative control for probe 3: a real [] per pin (queried, nothing found)
+    must keep reporting CLEAN — the outage fix must not turn clean answers gray."""
+    files = {"package.json": json.dumps({"dependencies": {"typescript": "7.0.2"}})}
+    result = await run_scan(files, overrides=_clean_stubs())
+    assert result["verdict"] == "CLEAN"
+
+
+# --- probe 4: a license-registry outage is silent the same way ---------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 2): fetch_license returns None on any HTTP "
+    "failure (licenses.py:104-107) and the consumer continues past it "
+    "(licenses.py:214-216), so an unreachable registry reads as 'checked, no "
+    "copyleft found' and the verdict reports CLEAN. Flip when fetch failures "
+    "propagate as sticky partial coverage.",
+)
+@pytest.mark.asyncio
+async def test_probe_license_outage_is_not_reported_clean():
+    files = {"package.json": json.dumps({"dependencies": {"left-pad": "1.3.0"}})}
+
+    async def outage(_ecosystem, _name, _client=None):
+        return None  # unreachable — indistinguishable from 'no license' today
+
+    stubs = _clean_stubs()
+    stubs["fetch_license"] = outage
+    result = await run_scan(files, overrides=stubs)
+
+    assert result["verdict"] == "UNVERIFIED", f"license outage reported as {result['verdict']}"
+
+
+@pytest.mark.asyncio
+async def test_control_copyleft_license_still_surfaced():
+    """Negative control for probe 4: the license channel itself must keep working
+    when the registry answers."""
+    files = {"package.json": json.dumps({"dependencies": {"left-pad": "1.3.0"}})}
+
+    async def gpl(_ecosystem, _name, _client=None):
+        return "GPL-3.0-only"
+
+    stubs = _clean_stubs()
+    stubs["fetch_license"] = gpl
+    result = await run_scan(files, overrides=stubs)
+    assert any(f["rule_id"] == "SQG005" for f in result["findings"])
+
+
+# --- probe 5: the gate ignores non-conclusive rule rows -----------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 2): gate._has_incomplete_failure hardcodes "
+    "('errored', 'timed_out') (gate.py:57-59) instead of coverage's _CONCLUSIVE "
+    "registry, so a 'partial' row with zero findings still yields CLEAN. Flip when "
+    "the gate recomputes conclusiveness from the rows/registry.",
+)
+def test_probe_partial_rule_row_is_not_clean():
+    cov = {"rules": [{"rule_id": "SQG004", "status": "partial"}], "unexamined_files": 0}
+    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 2), live instance: SQG002 disabled via "
+    "DISABLED_ANALYZERS with the AWS key present → findings=[], row "
+    "'not_run_disabled' is not in the gate's hardcoded list → verdict CLEAN. "
+    "Switching the secret scanner off must never produce a green bill.",
+)
+@pytest.mark.asyncio
+async def test_probe_disabled_secret_scanner_is_not_clean(monkeypatch):
+    monkeypatch.setattr(settings, "disabled_analyzers", "SQG002")
+    files = {"app/config.py": 'AWS_KEY = "AKIAIOSFODNN7REALKEY"\n'}
+    result = await run_scan(files, overrides=_clean_stubs())
+    assert result["verdict"] == "UNVERIFIED", (
+        f"disabled secret scanner reported as {result['verdict']}; "
+        f"coverage.clean={result['coverage']['clean']}"
+    )
+
+
+def test_control_errored_rule_row_is_still_unverified():
+    """Keeper: the two statuses the gate already honours must keep working."""
+    cov = {"rules": [{"rule_id": "SQG004", "status": "errored"}], "unexamined_files": 0}
+    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
+
+
+def test_control_all_conclusive_zero_findings_is_clean():
+    cov = {"rules": [{"rule_id": "SQG004", "status": "ran"}], "unexamined_files": 0}
+    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.CLEAN
+
+
+# --- probe 6: a malformed lockfile reads as a valid empty one -----------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 2): extract_pinned_lockfile swallows parse "
+    "errors into [] (manifests.py:477) with no unresolved signal, so SQG004 "
+    "reports 'ran' over a lockfile it never read a single pin from and the "
+    "verdict reports CLEAN. Flip when recognized-but-malformed files produce "
+    "unresolved coverage.",
+)
+@pytest.mark.asyncio
+async def test_probe_malformed_lockfile_is_not_reported_clean():
+    files = {
+        "package.json": json.dumps({"dependencies": {"lodash": "4.17.21"}}),
+        # Truncated mid-entry: a real parser error, not an empty schema.
+        "package-lock.json": '{"name": "x", "lockfileVersion": 3, "packages": {"node_modules/lodash": {"version": "4.17.2',
+        "app/main.py": "import lodash\n",
+    }
+    result = await run_scan(files, overrides=_clean_stubs())
+
+    assert result["verdict"] == "UNVERIFIED", (
+        f"corrupted lockfile reported as {result['verdict']}; SQG004 row: "
+        f"{[r for r in result['coverage']['rules'] if r['rule_id'] == 'SQG004']}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_control_valid_lockfile_still_clean():
+    """Negative control for probe 6: a VALID lockfile (parseable, pins resolve,
+    nothing vulnerable) must keep reporting CLEAN — the malformed-file fix must
+    distinguish 'read and empty/checked' from 'could not read'."""
+    files = {
+        "package.json": json.dumps({"dependencies": {"lodash": "4.17.21"}}),
+        "package-lock.json": json.dumps(
+            {
+                "name": "x",
+                "lockfileVersion": 3,
+                "packages": {"node_modules/lodash": {"version": "4.17.21"}},
+            }
+        ),
+        "app/main.py": "import lodash\n",
+    }
+    result = await run_scan(files, overrides=_clean_stubs())
+    assert result["verdict"] == "CLEAN"
+
+
+# --- probe 7: SAST findings carry raw line content into logs/persistence ------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="CR-HARDENING finding (Phase 3): sast.py:150-151 embed the raw line "
+    "(content.strip()) in message and evidence and worker.py:285 logs the "
+    "message, so a credential on a SAST-flagged line leaks into logs/persistence "
+    "even though SQG002's own findings are redacted. Flip when canonical "
+    "findings are redacted before hashing/logging/persistence.",
+)
+@pytest.mark.asyncio
+async def test_probe_sast_finding_does_not_echo_raw_line_content():
+    files = {"app/legacy.py": f"eval(\"login('svc', '{CANARY_SECRET}')\")\n"}
+    result = await run_scan(files)
+
+    # Attribution guard: the SAST path must have fired at all, else the
+    # redaction assertion would pass vacuously.
+    assert any(f["rule_id"] == "SQG006" for f in result["findings"]), (
+        "SAST did not flag the eval line — probe fixture broken"
+    )
+    # No field of the serialized report may carry the raw canary.
+    assert CANARY_SECRET not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_control_sqg002_own_findings_are_redacted():
+    """Keeper: SQG002's CERTAIN tier already redacts (head...tail form). This is
+    the standard probe 7's fix must bring the rest of the estate up to."""
+    files = {"app/config.py": 'AWS_KEY = "AKIAIOSFODNN7REALKEY"\n'}
+    result = await run_scan(files)
+    assert any(f["rule_id"] == "SQG002" for f in result["findings"])
+    assert "AKIAIOSFODNN7REALKEY" not in json.dumps(result)
