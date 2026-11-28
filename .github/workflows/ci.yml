@@ -81,6 +81,12 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
+      # Unit tests were absent from CI entirely: 69 Vitest tests existed and
+      # passed locally while CI ran lint + types + build only — a gate CI never
+      # invokes has never run, so a web regression shipped green. Kept before
+      # the build: a failing test should stop the pipeline before the slower
+      # build step, not after it.
+      - run: npm test
       - run: npm run build
 
   security:
