@@ -204,18 +204,49 @@ _REVERSE_DNS = re.compile(r"^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}$")
 _CONST_VALUE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _DUNDER_SENTINEL = re.compile(r"^__[A-Za-z0-9_]+__$")
 
-# A lowercase, colon-namespaced identifier — a Redis/cache key, config path or metric
-# name (`wikipedia_enterprise:access_token`). Not a credential: it names the place a
-# secret lives. Every segment must start with a lowercase letter, so a word-like
-# prefix followed by a random token (`svc:9Qm2Lx8...`) is NOT covered.
+# A lowercase, colon-namespaced identifier (`wikipedia_enterprise:access_token`).
+# Every segment must start with a lowercase letter, so a word-like prefix followed
+# by a random token (`svc:9Qm2Lx8...`) is NOT covered.
+#
+# Matching this shape ALONE no longer suppresses anything (CR-HARDENING probe,
+# 2026-11-29): the old unconditional suppression hid real colon-separated
+# credentials (`db_password = "primary:ks93hw2mfb30xqz5va8lk4"`) because they
+# shared the shape. Suppression now requires evidence the value is a storage
+# LOCATION, in `_looks_nonsecret_value` — see the branch there.
 _NAMESPACED_ID = re.compile(r"^[a-z][a-z0-9_.-]*(?::[a-z][a-z0-9_.-]*)+$")
+
+# Assignment-name words that mark the value as a storage REFERENCE (a cache key,
+# queue name, config path) rather than credential material. Deliberately narrow,
+# and deliberately directioned: a reference suffix missing here costs at worst one
+# advisory FP (surfacing is the fail-safe direction for a secret scanner); a
+# credential word wrongly ignored here would suppress a real secret.
+_REFERENCE_NAME_SUFFIXES = (
+    "_key", "_name", "_id", "_prefix", "_namespace",
+    "_topic", "_queue", "_channel", "_field", "_attr", "_column",
+)
+# Credential-head vocabulary that disqualifies a `_key`-style name from being a
+# reference: Flask's SECRET_KEY, AWS access keys and api_key-style names hold
+# real credentials. Bare "token" is deliberately NOT here — the original
+# scan #38 case (REDIS_TOKEN_KEY) is a token's cache slot, not a token, and
+# token-named assignments keep the value-level checks instead.
+_CREDENTIAL_HEAD_NAME = re.compile(
+    r"password|passphrase|passwd|pwd|api[_-]?key|access[_-]?key|secret",
+    re.IGNORECASE,
+)
+
+
+def _is_reference_name(name: str) -> bool:
+    """True when the assignment itself names a storage location (ends in a
+    reference suffix and carries no credential-head word)."""
+    low = name.lower()
+    return low.endswith(_REFERENCE_NAME_SUFFIXES) and not _CREDENTIAL_HEAD_NAME.search(low)
 
 # A quoted value that reads as an English phrase — letters, spaces, apostrophes,
 # hyphens, optional sentence punctuation, never a digit or symbol. Quoted tier only.
 _PROSE_VALUE = re.compile(r"^[A-Za-z][A-Za-z' \-]*[.!?]?$")
 
 
-def _looks_nonsecret_value(value: str) -> bool:
+def _looks_nonsecret_value(value: str, name: str = "") -> bool:
     v = value.strip()
     if not v:
         return True
@@ -245,10 +276,26 @@ def _looks_nonsecret_value(value: str) -> bool:
         return True
     # Scan #38 (firecrawl, 2026-11-27): `REDIS_TOKEN_KEY = "wikipedia_enterprise:
     # access_token"` was reported as a hardcoded credential. A namespaced identifier
-    # is the key a token is stored under, not the token; the credential-word match came
-    # from the variable name, and the value is plainly not a secret.
+    # can be the key a token is stored under — but the SHAPE alone does not prove it
+    # (CR-HARDENING probe, 2026-11-29: real colon-separated credentials share the
+    # shape and were suppressed wholesale). Suppression now needs corroboration:
     if _NAMESPACED_ID.match(v):
-        return True
+        # Explicit storage-reference naming (cache_key/session_key/…_id) — an index
+        # or path, whatever the value looks like. Credential-head names (secret_key,
+        # api_key, …password) never qualify — see _CREDENTIAL_HEAD_NAME.
+        if _is_reference_name(name):
+            return True
+        # Letters-only segments are location evidence too (service:object paths) —
+        # but ONLY without a credential-head name, because lowercase human
+        # passphrases are letters-only as well (`password = "vault:correct-horse-
+        # battery-staple"` must surface). Residual: a letters-only passphrase under
+        # a generic token-ish name is treated as a location — the value's shape is
+        # indistinguishable from a config path, and this rule stays advisory.
+        if not any(ch.isdigit() for ch in v) and not _CREDENTIAL_HEAD_NAME.search(name):
+            return True
+        # Everything else (digit-bearing, or letters-only under a credential-head
+        # name): fall through to the entropy floor and beyond — the lowercase-colon
+        # shape suppresses nothing on its own.
     # Entropy floor for non-spacey tokens: real random secrets/passwords exceed 2.7
     # bits/char; repetitive or low-entropy identifiers do not.
     if " " not in v and _shannon_entropy(v) < 2.7:
@@ -524,7 +571,7 @@ async def check_secrets(diff: str, repo_context: dict) -> List[Finding]:
                     line_in_test
                     or in_example
                     or _is_nonsecret_name(a.group("name"))
-                    or _looks_nonsecret_value(a.group("value"))
+                    or _looks_nonsecret_value(a.group("value"), a.group("name"))
                 ):
                     continue
                 if _is_allowlisted(_window(content, a.start(), a.end())):

@@ -157,13 +157,17 @@ async def test_control_alias_label_is_never_queried_as_a_package():
 # --- probe 2: the lowercase-colon rule hides real secrets --------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 1): _NAMESPACED_ID in "
-    "_looks_nonsecret_value (secrets.py:250) suppresses any credential-named "
-    "assignment whose value is lowercase-with-colons, whatever its entropy. Flip "
-    "when the suppression carries assignment-name context / narrowed semantics.",
-)
+# PHASE 1 FIX FLIPPED (2026-11-29): _looks_nonsecret_value now takes the
+# assignment name and only suppresses namespaced values with corroborating
+# evidence — an explicit reference name (_key/_id/_path family sans credential
+# head), or letters-only segments under a non-head name. Digit-bearing values
+# under generic or credential-head names surface. Mutation probes for this flip
+# (run 2026-11-29, each red before restore):
+#   (a) _is_reference_name → False → test_reference_name_with_random_index_
+#       stays_suppressed (test_secrets.py) fails;
+#   (b) letters-only branch removed → test_letters_only_config_path_stays_
+#       suppressed (test_secrets.py) fails;
+#   (c) reverting to unconditional suppression → this test fails.
 @pytest.mark.asyncio
 async def test_probe_colon_separated_credential_is_still_surfaced():
     files = {"app/auth.py": f'db_password = "primary:{CANARY_SECRET}"\n'}
