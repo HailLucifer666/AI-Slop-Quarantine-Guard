@@ -313,3 +313,30 @@ def test_collect_workspace_names_skips_malformed_and_non_manifests():
         "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
     }
     assert collect_workspace_names(files) == {}
+
+
+def test_package_json_npm_alias_value_resolves_to_the_declared_version():
+    """CR-HARDENING Phase 1 (2026-11-29): #47 resolved the alias *name* but stored
+    the raw `npm:typescript@7.0.2` spec as the version, so SQG004's exact-semver
+    filter dropped the pin and an advisory-bearing alias never reached OSV. The
+    value must be the target's declared version/range, not the raw expression."""
+    content = """
+{
+  "dependencies": {
+    "typescript-7": "npm:typescript@7.0.2",
+    "react-next": "npm:react@^19.0.0",
+    "scoped-alias": "npm:@scope/pkg@2.1.0",
+    "bare-alias": "npm:lodash",
+    "mangled": "npm:@^1.0.0",
+    "plain": "1.2.3"
+  }
+}
+"""
+    deps = parse_package_json(content)
+    assert deps["typescript"] == "7.0.2"          # exact pin — OSV-checkable
+    assert deps["react"] == "^19.0.0"             # range as declared — unresolved, never invented
+    assert deps["@scope/pkg"] == "2.1.0"          # scoped target
+    assert deps["lodash"] == ""                   # no version declared → no claim
+    assert "mangled" not in str(deps) and "@^1.0.0" not in str(deps)  # unparseable → silent
+    assert deps["plain"] == "1.2.3"               # non-alias specs untouched
+    assert "typescript-7" not in deps             # the label never appears

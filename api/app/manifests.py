@@ -67,11 +67,12 @@ def _is_non_registry(spec: str) -> bool:
 # a different local name — so it is resolved rather than skipped.
 _SPEC_SCHEME = re.compile(r"^([a-z][a-z0-9+.-]*):", re.IGNORECASE)
 # `npm:<target>[@<range>]`, where <target> may be scoped (`@scope/name`).
-_NPM_ALIAS_SPEC = re.compile(r"^npm:((?:@[^/@]+/)?[^@]+)(?:@.+)?$", re.IGNORECASE)
+_NPM_ALIAS_SPEC = re.compile(r"^npm:((?:@[^/@]+/)?[^@]+)(?:@(.+))?$", re.IGNORECASE)
 
 
-def _registry_name(name: str, spec: str) -> Optional[str]:
-    """The package name a registry can answer about, or None when we cannot know it.
+def _registry_dep(name: str, spec: str) -> Optional[Tuple[str, str]]:
+    """The (registry name, declared version/range) a dependency resolves to, or
+    None when we cannot know it.
 
     Scan #38 (firecrawl, 2026-11-27): `"typescript-7": "npm:typescript@7.0.2"` was
     reported as `Package 'typescript-7' does not exist in npm (404)` — CERTAIN and
@@ -83,17 +84,27 @@ def _registry_name(name: str, spec: str) -> Optional[str]:
     *target* is still caught, while a look-alike alias *label* is not a package at all.
 
     Any other `scheme:` spec reaching here is one we cannot interpret — the
-    file:/git:/workspace:/portal:/url forms are filtered before this. Returning the key
-    would turn "I do not understand this spec" into "this package does not exist", the
-    same confident false claim in a different dress (gate E, kee class 4d). Hence None:
-    an unreadable spec produces no claim, never a guess.
+    file:/git:/workspace:/portal:/url forms are filtered before this. Returning a
+    result would turn "I do not understand this spec" into "this package does not
+    exist", the same confident false claim in a different dress (gate E, kee class
+    4d). Hence None: an unreadable spec produces no claim, never a guess.
+
+    CR-HARDENING Phase 1 (2026-11-29): the resolved VALUE is the target's declared
+    version/range, not the raw `npm:` expression. Storing the raw expression as the
+    version dropped the pin at SQG004's exact-semver filter, so an advisory-bearing
+    alias never reached OSV (probed end to end in test_scan.py). The declared range
+    is returned as-is — exact pins flow to SQG004, ranges stay unresolved rather
+    than inventing an installed version, and a bare `npm:target` yields "" (a name
+    we can check, no version claim).
     """
     m = _SPEC_SCHEME.match(spec)
     if m is None:
-        return name
+        return name, spec
     if m.group(1).lower() == "npm":
         alias = _NPM_ALIAS_SPEC.match(spec)
-        return alias.group(1) if alias else None
+        if alias is None:
+            return None
+        return alias.group(1), alias.group(2) or ""
     return None
 
 
@@ -147,10 +158,10 @@ def parse_package_json(content: str) -> Dict[str, str]:
             for name, version in block.items():
                 if not isinstance(version, str) or _is_non_registry(version):
                     continue
-                registry_name = _registry_name(name, version)
-                if registry_name is None:
+                resolved = _registry_dep(name, version)
+                if resolved is None:
                     continue  # a spec form we cannot resolve — never guess a name
-                deps[registry_name] = version
+                deps[resolved[0]] = resolved[1]
     return deps
 
 
