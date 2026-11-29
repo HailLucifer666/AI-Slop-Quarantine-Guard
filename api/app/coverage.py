@@ -36,7 +36,8 @@ from app.manifests import (
 # any of them in with RAN is how a blind spot gets sold as a clean bill of health.
 RAN = "ran"
 PARTIAL = "partial"                             # ran, but not over everything it saw
-NOT_RUN_UNSUPPORTED = "not_run_unsupported"     # nothing in the repo this check can read
+NOT_RUN_UNSUPPORTED = "not_run_unsupported"     # legacy: nothing in the repo this check could read
+NOT_APPLICABLE = "not_applicable"               # nothing in this repository for the check to read
 NOT_RUN_ENGINE_MISSING = "not_run_engine_missing"  # required binary absent (Phase 4)
 NOT_RUN_DISABLED = "not_run_disabled"           # operator kill-switch
 NOT_RUN_MISSING = "not_run_missing"             # required rule produced no coverage row
@@ -358,7 +359,7 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
     if cap.language_independent:
         coverage.covered = [f"all text files ({census.files_total})"]
         if census.files_total == 0:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = "no readable files were ingested"
         return coverage
 
@@ -371,7 +372,7 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
             f"{lang} ({n} files)" for lang, n in sorted(uncovered.items(), key=lambda kv: -kv[1])
         ]
         if not coverage.covered:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = (
                 "this check only reads " + ", ".join(sorted(cap.languages))
                 + "; none were found in this repository"
@@ -387,7 +388,7 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
         missing = (census.ecosystems - cap.ecosystems) | census.unreadable_ecosystems
         coverage.not_covered = sorted(missing)
         if not present:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = (
                 "no dependency manifest this check understands was found (it reads "
                 + ", ".join(sorted(cap.ecosystems)) + ")"
@@ -471,9 +472,12 @@ def summarize(coverages: List[RuleCoverage], unexamined_count: int = 0) -> dict:
     """Roll per-rule coverage into the numbers a report headline needs.
 
     CLEAN is derived from the server-owned required-rule registry, never from row
-    count alone: every required rule needs exactly one conclusive row, no unknown or
-    duplicate rows may exist, and every file must have been read. A missing row is
-    reported explicitly as ``not_run_missing`` instead of simply shrinking the total.
+    count alone: every required rule needs exactly one row, no unknown or duplicate
+    rows may exist, every APPLICABLE rule must be conclusive, and every file must have
+    been read. A rule with nothing in this repository to read is ``not_applicable``
+    and does not disqualify a clean result; a rule excluded by truncation is
+    ``partial`` and does. A missing row is reported explicitly as ``not_run_missing``
+    instead of simply shrinking the total.
     """
     grouped: Dict[str, List[RuleCoverage]] = {rule_id: [] for rule_id in REQUIRED_RULE_IDS}
     unknown_rows: List[RuleCoverage] = []
@@ -483,14 +487,32 @@ def summarize(coverages: List[RuleCoverage], unexamined_count: int = 0) -> dict:
         else:
             unknown_rows.append(coverage)
 
-    conclusive_required = sum(
-        1
-        for rows in grouped.values()
-        if len(rows) == 1 and rows[0].is_conclusive
-    )
+    applicable = 0
+    conclusive = 0
+    not_applicable = 0
+    incomplete = 0
+    # A required rule with zero or duplicate rows is a broken registry, not a rule
+    # that happens to be absent from the denominator.
+    structure_ok = True
+    for rows in grouped.values():
+        if len(rows) != 1:
+            structure_ok = False
+            incomplete += 1  # missing or duplicate: one unresolved requirement
+            continue
+        row = rows[0]
+        if row.status == NOT_APPLICABLE:
+            not_applicable += 1
+            continue
+        applicable += 1
+        if row.is_conclusive:
+            conclusive += 1
+        else:
+            incomplete += 1
     every_rule_conclusive = (
-        conclusive_required == len(REQUIRED_RULE_IDS)
+        structure_ok
         and not unknown_rows
+        and applicable > 0
+        and conclusive == applicable
     )
     everything_read = unexamined_count == 0
     findings = sum(c.findings for c in coverages)
@@ -509,8 +531,10 @@ def summarize(coverages: List[RuleCoverage], unexamined_count: int = 0) -> dict:
 
     return {
         "rules_total": len(REQUIRED_RULE_IDS),
-        "rules_ran": conclusive_required,
-        "rules_incomplete": len(REQUIRED_RULE_IDS) - conclusive_required,
+        "rules_ran": conclusive,
+        "rules_applicable": applicable,
+        "rules_not_applicable": not_applicable,
+        "rules_incomplete": incomplete,
         "fully_covered": fully_covered,
         "clean": fully_covered and findings == 0,
         "unexamined_files": unexamined_count,
@@ -540,7 +564,11 @@ def is_coverage_conclusive(coverage: Optional[dict]) -> bool:
         return False
     if coverage.get("unexamined_files", 0) != 0:
         return False
-    return all(row.get("status") == RAN for row in rows)
+    statuses = [row.get("status") for row in rows]
+    if any(status not in (RAN, NOT_APPLICABLE) for status in statuses):
+        return False
+    # A repository with nothing for any check to read is inconclusive, not clean.
+    return RAN in statuses
 
 
 def normalize_stored_analytics(analytics: Optional[dict], coverage: Optional[dict]) -> None:

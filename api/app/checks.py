@@ -108,6 +108,7 @@ def would_block_findings(findings: List[Finding], blocked_rules) -> List[Finding
 _STATUS_LABEL = {
     "ran": "ran",
     "partial": "partial",
+    "not_applicable": "not applicable",
     "not_run_unsupported": "not run — unsupported",
     "not_run_engine_missing": "not run — engine missing",
     "not_run_disabled": "not run — switched off",
@@ -144,10 +145,11 @@ def format_coverage_table(coverage: Optional[dict]) -> str:
             f"| {status} | {covered} | {not_covered} | {rule['findings']} |"
         )
     incomplete = coverage.get("rules_incomplete", 0)
+    applicable = coverage.get("rules_applicable", coverage.get("rules_total", 0))
     if incomplete:
         lines += [
             "",
-            f"**{incomplete} of {coverage.get('rules_total', 0)} checks did not reach a "
+            f"**{incomplete} of {applicable} applicable checks did not reach a "
             "conclusive result.** Anything they would have caught is unknown, not absent.",
         ]
     lines += ["", "</details>"]
@@ -162,13 +164,20 @@ def _no_findings_summary(coverage: Optional[dict]) -> str:
         return "**No problems found.** (Check coverage was not recorded for this run.)"
 
     total = coverage.get("rules_total", 0)
+    applicable = coverage.get("rules_applicable", total)
     ran = coverage.get("rules_ran", 0)
+    if applicable == 0:
+        return (
+            "⚠️ **No check had anything it could read in this repository**, so this "
+            "run proves nothing about the code. See the table below for what was found."
+        )
     if coverage.get("fully_covered"):
-        return f"✅ **All {total} checks ran and found nothing.**"
+        return f"✅ **All {applicable} applicable checks ran and found nothing.**"
+    incomplete = coverage.get("rules_incomplete", max(applicable - ran, 0))
     return (
-        f"⚠️ **{ran} of {total} checks ran. No problems found in what was scanned** — "
-        f"{total - ran} could not run, so this is not a clean bill of health. See the "
-        "table below for what was skipped and why."
+        f"⚠️ **{ran} of {applicable} applicable checks ran. No problems found in what "
+        f"was scanned** — {incomplete} could not run, so this is not a clean bill of "
+        "health. See the table below for what was skipped and why."
     )
 
 

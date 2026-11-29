@@ -173,7 +173,7 @@ export function ScanResults({ scan }: { scan: ScanDetail }) {
             <CheckCircle2 className="h-10 w-10" style={{ color: "var(--sev-clean)" }} aria-hidden />
             <h2 className="font-display text-xl font-bold" style={{ color: "var(--text)" }}>All clear</h2>
             <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-              All {a.rules_total} checks ran and found nothing.
+              All {a.rules_applicable ?? a.rules_total} applicable checks ran and found nothing.
             </p>
           </div>
         ) : (
@@ -184,7 +184,9 @@ export function ScanResults({ scan }: { scan: ScanDetail }) {
             </h2>
             <p className="max-w-xl text-sm" style={{ color: "var(--text-muted)" }}>
               {a
-                ? `${a.rules_ran} of ${a.rules_total} checks ran. This is not a clean bill of health — see what was checked below.`
+                ? (a.rules_applicable ?? a.rules_total) === 0
+                  ? "No check had anything it could read in this repository, so this scan proves nothing about the code."
+                  : `${a.rules_ran} of ${a.rules_applicable ?? a.rules_total} applicable checks ran. This is not a clean bill of health — see what was checked below.`
                 : "Coverage wasn't recorded for this scan, so we can't say every check ran."}
             </p>
           </div>

@@ -46,6 +46,7 @@ import json
 import pytest
 
 from app.config import settings
+from app.coverage import CAPABILITIES, NOT_APPLICABLE, PARTIAL, RAN, RuleCoverage, summarize
 from app.gate import GateInput, Verdict, decide
 from app.scan import run_scan
 
@@ -77,6 +78,22 @@ def _clean_stubs(recorded_pins=None):
         return "MIT"
 
     return {"check_exists": exists, "query_batch": batch, "fetch_license": license}
+
+
+def _full_coverage(overrides=None):
+    """A complete, policy-versioned coverage summary for the gate-level controls.
+
+    The gate no longer accepts a single hand-written row: it recomputes from the
+    required-rule registry, so a control must provide every required rule exactly
+    once. ``overrides`` replaces one rule's status to probe a specific state.
+    """
+    overrides = overrides or {}
+    return summarize(
+        [
+            RuleCoverage(rid, CAPABILITIES[rid].title, overrides.get(rid, RAN))
+            for rid in CAPABILITIES
+        ]
+    )
 
 
 # --- probe 1: npm alias loses its target version before SQG004 --------------------
@@ -207,13 +224,8 @@ async def test_control_certain_tier_unaffected_by_value_checks():
 # --- probe 3: an OSV outage is indistinguishable from clean ------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 2): query_osv_batch returns None per pin on "
-    "outage and check_vulnerabilities treats None like [] (vulns.py:626), so the "
-    "rule row stays 'ran' and the verdict reports CLEAN. Flip when provider "
-    "outcomes propagate through coverage.",
-)
+# PHASE 2 FIX FLIPPED (2026-11-30): provider outcomes now propagate as sticky
+# partial coverage, so the outage no longer reads as "queried, nothing found".
 @pytest.mark.asyncio
 async def test_probe_osv_outage_is_not_reported_clean():
     files = {"package.json": json.dumps({"dependencies": {"typescript": "7.0.2"}})}
@@ -244,14 +256,8 @@ async def test_control_genuinely_clean_osv_answer_still_clean():
 # --- probe 4: a license-registry outage is silent the same way ---------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 2): fetch_license returns None on any HTTP "
-    "failure (licenses.py:104-107) and the consumer continues past it "
-    "(licenses.py:214-216), so an unreachable registry reads as 'checked, no "
-    "copyleft found' and the verdict reports CLEAN. Flip when fetch failures "
-    "propagate as sticky partial coverage.",
-)
+# PHASE 2 FIX FLIPPED (2026-11-30): a license fetch failure is now a sticky
+# partial result, not "checked, no copyleft found".
 @pytest.mark.asyncio
 async def test_probe_license_outage_is_not_reported_clean():
     files = {"package.json": json.dumps({"dependencies": {"left-pad": "1.3.0"}})}
@@ -284,25 +290,16 @@ async def test_control_copyleft_license_still_surfaced():
 # --- probe 5: the gate ignores non-conclusive rule rows -----------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 2): gate._has_incomplete_failure hardcodes "
-    "('errored', 'timed_out') (gate.py:57-59) instead of coverage's _CONCLUSIVE "
-    "registry, so a 'partial' row with zero findings still yields CLEAN. Flip when "
-    "the gate recomputes conclusiveness from the rows/registry.",
-)
+# PHASE 2 FIX FLIPPED (2026-11-30): the gate now derives conclusiveness from the
+# coverage registry, so a partial row with zero findings is UNVERIFIED.
 def test_probe_partial_rule_row_is_not_clean():
-    cov = {"rules": [{"rule_id": "SQG004", "status": "partial"}], "unexamined_files": 0}
-    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
+    assert decide(
+        GateInput(findings=[], coverage=_full_coverage({"SQG004": PARTIAL}))
+    ) is Verdict.UNVERIFIED
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 2), live instance: SQG002 disabled via "
-    "DISABLED_ANALYZERS with the AWS key present → findings=[], row "
-    "'not_run_disabled' is not in the gate's hardcoded list → verdict CLEAN. "
-    "Switching the secret scanner off must never produce a green bill.",
-)
+# PHASE 2 FIX FLIPPED (2026-11-30): a disabled analyzer is a non-conclusive row
+# under the required-rule registry, so switching SQG002 off cannot produce green.
 @pytest.mark.asyncio
 async def test_probe_disabled_secret_scanner_is_not_clean(monkeypatch):
     monkeypatch.setattr(settings, "disabled_analyzers", "SQG002")
@@ -315,27 +312,45 @@ async def test_probe_disabled_secret_scanner_is_not_clean(monkeypatch):
 
 
 def test_control_errored_rule_row_is_still_unverified():
-    """Keeper: the two statuses the gate already honours must keep working."""
-    cov = {"rules": [{"rule_id": "SQG004", "status": "errored"}], "unexamined_files": 0}
-    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
+    """Keeper: an errored applicable rule is incomplete even beside seven clean ones."""
+    assert (
+        decide(GateInput(findings=[], coverage=_full_coverage({"SQG004": "errored"})))
+        is Verdict.UNVERIFIED
+    )
 
 
 def test_control_all_conclusive_zero_findings_is_clean():
-    cov = {"rules": [{"rule_id": "SQG004", "status": "ran"}], "unexamined_files": 0}
-    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.CLEAN
+    assert decide(GateInput(findings=[], coverage=_full_coverage())) is Verdict.CLEAN
+
+
+def test_control_not_applicable_rule_does_not_disqualify_clean():
+    """A rule with nothing to read in this repo is not a failure; the applicable
+    rules still have to be conclusive."""
+    assert (
+        decide(
+            GateInput(findings=[], coverage=_full_coverage({"SQG009": NOT_APPLICABLE}))
+        )
+        is Verdict.CLEAN
+    )
+
+
+def test_control_all_not_applicable_is_not_clean():
+    """A repo with nothing for any check to read has proven nothing, so it is
+    inconclusive rather than clean."""
+    cov = summarize(
+        [
+            RuleCoverage(rid, CAPABILITIES[rid].title, NOT_APPLICABLE)
+            for rid in CAPABILITIES
+        ]
+    )
+    assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
 
 
 # --- probe 6: a malformed lockfile reads as a valid empty one -----------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 2): extract_pinned_lockfile swallows parse "
-    "errors into [] (manifests.py:477) with no unresolved signal, so SQG004 "
-    "reports 'ran' over a lockfile it never read a single pin from and the "
-    "verdict reports CLEAN. Flip when recognized-but-malformed files produce "
-    "unresolved coverage.",
-)
+# PHASE 2 FIX FLIPPED (2026-11-30): a recognized-but-unreadable lockfile is now an
+# explicit parse failure and makes the rule partial.
 @pytest.mark.asyncio
 async def test_probe_malformed_lockfile_is_not_reported_clean():
     files = {
