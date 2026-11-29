@@ -577,7 +577,7 @@ async def check_vulnerabilities(
             if is_lock:
                 # Lockfile: the fully resolved tree, all pinned exactly.
                 assert lock_eco is not None
-                pins = [(lock_eco, n, v) for n, v in extract_pinned_lockfile(path, content)]
+                pins = [(lock_eco, n, v) for n, v in extract_pinned_lockfile(path, content).pins]
                 locate = lambda n, v, a: _find_lock_line(n, v, a, path)  # noqa: E731 — format needs the filename
             elif is_versioned:
                 # go.mod / pom.xml / build.gradle / *.csproj — literal versions only;

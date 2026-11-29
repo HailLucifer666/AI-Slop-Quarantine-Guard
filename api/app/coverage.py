@@ -25,6 +25,7 @@ from typing import Dict, List, Optional
 from app.manifests import (
     LOCKFILE_ECOSYSTEM,
     MANIFEST_ECOSYSTEM,
+    manifest_parse_error,
     parse_pins,
     versioned_manifest_ecosystem,
 )
@@ -121,6 +122,10 @@ class Census:
     # Ecosystems with at least one manifest declaring a version range, or a dependency
     # whose version this file alone cannot resolve.
     range_ecosystems: set = field(default_factory=set)
+    # Recognized dependency files that could not be parsed at all. This is stronger
+    # than a version range: even the declared dependency set is unknown. Values are
+    # the parser's human-readable reason, consumed by the coverage detail.
+    parse_failures: Dict[str, str] = field(default_factory=dict)
 
     @property
     def ecosystems(self) -> set:
@@ -152,14 +157,20 @@ def take_census(files: Dict[str, str]) -> Census:
         if base in MANIFEST_ECOSYSTEM:
             ecosystem = MANIFEST_ECOSYSTEM[base]
             census.manifests[path] = ecosystem
+            error = manifest_parse_error(path, files[path])
+            if error:
+                census.parse_failures[path] = error
             if _declares_ranges(files[path], ecosystem):
                 census.range_ecosystems.add(ecosystem)
         elif base in LOCKFILE_ECOSYSTEM:
             ecosystem = LOCKFILE_ECOSYSTEM[base]
             census.lockfiles[path] = ecosystem
+            outcome = parse_pins(path, files[path])
+            if outcome.parse_error:
+                census.parse_failures[path] = outcome.parse_error
             # Bundler GIT/PATH gems and branch-pinned Composer packages have no
             # queryable release version even though the lockfile is fully readable.
-            if parse_pins(path, files[path]).unresolved:
+            if outcome.unresolved:
                 census.range_ecosystems.add(ecosystem)
         elif base in _UNSUPPORTED_MANIFESTS:
             census.unreadable_manifests[path] = _UNSUPPORTED_MANIFESTS[base]
@@ -167,9 +178,12 @@ def take_census(files: Dict[str, str]) -> Census:
             versioned_eco = versioned_manifest_ecosystem(path)
             if versioned_eco:
                 census.versioned_manifests[path] = versioned_eco
+                outcome = parse_pins(path, files[path])
+                if outcome.parse_error:
+                    census.parse_failures[path] = outcome.parse_error
                 # A Gradle version catalog, an inherited Maven property or a NuGet
                 # range means some dependency in this file has no determinable version.
-                if parse_pins(path, files[path]).unresolved:
+                if outcome.unresolved:
                     census.range_ecosystems.add(versioned_eco)
 
     # An ecosystem covered by one file is not "unreadable" because another of its files
@@ -348,6 +362,30 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
             coverage.detail = (
                 "no dependency manifest this check understands was found (it reads "
                 + ", ".join(sorted(cap.ecosystems)) + ")"
+            )
+            return coverage
+
+        # A recognized dependency file that could not be parsed tells us nothing about
+        # its contents. Name-based rules are affected by unreadable manifests in their
+        # ecosystems; SQG004 is affected by every exact-version source.
+        failed_files = sorted(
+            path for path in census.parse_failures
+            if (path in census.manifests or cap.needs_exact_versions)
+            and (
+                census.manifests.get(path)
+                or census.lockfiles.get(path)
+                or census.versioned_manifests.get(path)
+            ) in present
+        )
+        if failed_files:
+            coverage.status = PARTIAL
+            coverage.not_covered = sorted(set(coverage.not_covered) | {
+                f"{path} (parse failed: {census.parse_failures[path]})"
+                for path in failed_files
+            })
+            coverage.detail = (
+                f"{len(failed_files)} recognized dependency file(s) could not be parsed, "
+                "so their declared dependencies and versions are unknown"
             )
             return coverage
 

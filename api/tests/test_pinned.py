@@ -143,9 +143,11 @@ def test_pom_namespace_is_ignored():
     assert parse_pom_xml(POM).pins
 
 
-def test_malformed_pom_yields_nothing_rather_than_raising():
+def test_malformed_pom_is_an_explicit_parse_failure():
     result = parse_pom_xml("<project><dependencies>")
-    assert result.pins == [] and result.unresolved == 0
+    assert result.pins == []
+    assert result.unresolved == 1
+    assert result.parse_error
 
 
 GRADLE = """plugins { id 'java' }
@@ -333,7 +335,7 @@ def test_new_lockfiles_route_through_the_existing_lockfile_api():
     for name in ("Gemfile.lock", "composer.lock", "packages.lock.json"):
         assert name in LOCKFILE_ECOSYSTEM
     assert lockfile_ecosystem("composer.lock") == "packagist"
-    assert extract_pinned_lockfile("composer.lock", COMPOSER_LOCK)
+    assert extract_pinned_lockfile("composer.lock", COMPOSER_LOCK).pins
 
 
 def test_versioned_manifests_stay_out_of_the_name_lookup_map():

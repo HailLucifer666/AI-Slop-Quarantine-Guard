@@ -234,7 +234,7 @@ def test_pnpm_lock_yaml_parses_v6_and_v9():
         "  /@scope/pkg@1.2.3(react@18.2.0):\n"
         "    resolution: {integrity: sha512-ghi}\n"
     )
-    pins = extract_pinned_lockfile("pnpm-lock.yaml", content)
+    pins = extract_pinned_lockfile("pnpm-lock.yaml", content).pins
     assert ("lodash", "4.17.23") in pins
     assert ("@babel/core", "7.24.0") in pins
     assert ("@scope/pkg", "1.2.3") in pins
@@ -251,7 +251,7 @@ def test_bun_lock_jsonc_parses_with_trailing_commas():
         "  },\n"
         "}\n"
     )
-    pins = extract_pinned_lockfile("bun.lock", content)
+    pins = extract_pinned_lockfile("bun.lock", content).pins
     assert ("lodash", "4.17.23") in pins
     assert ("@babel/core", "7.24.0") in pins
 
@@ -264,7 +264,7 @@ def test_uv_lock_parses_toml_packages():
         'name = "requests"\n'
         'version = "2.31.0"\n'
     )
-    assert extract_pinned_lockfile("uv.lock", content) == [("requests", "2.31.0")]
+    assert extract_pinned_lockfile("uv.lock", content).pins == [("requests", "2.31.0")]
 
 
 @pytest.mark.asyncio

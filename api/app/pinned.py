@@ -37,10 +37,18 @@ Pin = Tuple[str, str]
 
 @dataclass
 class ManifestPins:
-    """What one manifest or lockfile pinned, and how much of it we could not resolve."""
+    """What one manifest or lockfile pinned, and what it could not answer.
+
+    ``unresolved`` counts dependencies that were declared but whose installed version
+    is not determinable. ``parse_error`` is different and stronger: the file itself was
+    recognized but could not be read, so even the set of declared dependencies is
+    unknown. Coverage must treat the latter as partial, never as an empty dependency
+    list (CR-HARDENING finding 6, 2026-11-29).
+    """
 
     pins: List[Pin] = field(default_factory=list)
     unresolved: int = 0
+    parse_error: Optional[str] = None
 
 
 def _strip_v(version: str) -> str:
@@ -141,8 +149,8 @@ def parse_pom_xml(content: str) -> ManifestPins:
     result = ManifestPins()
     try:
         root = ET.fromstring(content)
-    except ET.ParseError:
-        return result
+    except ET.ParseError as exc:
+        return ManifestPins(unresolved=1, parse_error=f"invalid XML: {exc}")
 
     properties: Dict[str, str] = {}
     project_version = _child_text(root, "version")
@@ -254,8 +262,8 @@ def parse_csproj(content: str) -> ManifestPins:
     result = ManifestPins()
     try:
         root = ET.fromstring(content)
-    except ET.ParseError:
-        return result
+    except ET.ParseError as exc:
+        return ManifestPins(unresolved=1, parse_error=f"invalid XML: {exc}")
 
     for element in root.iter():
         if _localname(element.tag) != "PackageReference":
@@ -280,12 +288,12 @@ def parse_packages_lock_json(content: str) -> ManifestPins:
     result = ManifestPins()
     try:
         data = json.loads(content)
-    except (json.JSONDecodeError, ValueError):
-        return result
+    except (json.JSONDecodeError, ValueError) as exc:
+        return ManifestPins(unresolved=1, parse_error=f"invalid JSON: {exc}")
 
     frameworks = data.get("dependencies")
     if not isinstance(frameworks, dict):
-        return result
+        return ManifestPins(unresolved=1, parse_error="unrecognized packages.lock.json schema")
     for packages in frameworks.values():
         if not isinstance(packages, dict):
             continue
@@ -371,8 +379,13 @@ def parse_composer_lock(content: str) -> ManifestPins:
     result = ManifestPins()
     try:
         data = json.loads(content)
-    except (json.JSONDecodeError, ValueError):
-        return result
+    except (json.JSONDecodeError, ValueError) as exc:
+        return ManifestPins(unresolved=1, parse_error=f"invalid JSON: {exc}")
+
+    if not isinstance(data.get("packages"), list) and not isinstance(
+        data.get("packages-dev"), list
+    ):
+        return ManifestPins(unresolved=1, parse_error="unrecognized composer.lock schema")
 
     for section in ("packages", "packages-dev"):
         block = data.get(section)
