@@ -82,13 +82,10 @@ def _clean_stubs(recorded_pins=None):
 # --- probe 1: npm alias loses its target version before SQG004 --------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 1): parse_package_json keeps the raw "
-    "npm:typescript@7.0.2 spec as the version and _EXACT_SEMVER drops it, so the "
-    "alias pin never reaches OSV (manifests.py:153 + vulns.py:186). Flip to a "
-    "plain test when the alias parser returns target + version.",
-)
+# PHASE 1 FIX FLIPPED (2026-11-30): #47's second commit resolves an npm alias to
+# (target, declared range), so an exact alias pin reaches OSV. Verified passing with
+# --runxfail on the rebased branch before the strict marker was removed; the negative
+# controls below still pin the label-is-not-a-package and direct-pin behaviours.
 @pytest.mark.asyncio
 async def test_probe_alias_pin_reaches_osv_with_target_and_version():
     recorded_pins: list = []
@@ -104,8 +101,7 @@ async def test_probe_alias_pin_reaches_osv_with_target_and_version():
     stubs["query_batch"] = batch
     result = await run_scan(files, overrides=stubs)
 
-    # The alias target + version must be queried and produce a finding. Today the
-    # pin list is EMPTY (dropped before OSV), which is the mechanism under probe.
+    # The alias target + version must be queried and produce a finding.
     assert ("npm", "typescript", "7.0.2") in recorded_pins, (
         f"alias pin never queried; queried={recorded_pins!r}"
     )
