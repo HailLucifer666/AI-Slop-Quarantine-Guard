@@ -22,15 +22,11 @@ jobs:
       - run: pip install ruff==0.15.20
       - run: ruff check api/
 
-  # Informational only (continue-on-error): the codebase has ~40 pre-existing
-  # SQLAlchemy-related type errors (Column[T] vs T, sessionmaker overloads —
-  # the well-known friction of using mypy against SQLAlchemy models without the
-  # dedicated plugin) that would need a real typing cleanup pass to resolve.
-  # This job surfaces NEW errors for visibility without blocking merges on the
-  # pre-existing baseline; promote to blocking once that baseline is clean.
+  # Blocking: the pre-existing SQLAlchemy baseline is clean on 2026-11-29
+  # (mypy 1.19.1 with SQLAlchemy 2.0.51, 52 source files). Keep it blocking so a
+  # new type error cannot accumulate into the old advisory backlog again.
   type-check:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
