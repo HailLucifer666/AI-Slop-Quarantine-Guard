@@ -39,11 +39,16 @@ PARTIAL = "partial"                             # ran, but not over everything i
 NOT_RUN_UNSUPPORTED = "not_run_unsupported"     # nothing in the repo this check can read
 NOT_RUN_ENGINE_MISSING = "not_run_engine_missing"  # required binary absent (Phase 4)
 NOT_RUN_DISABLED = "not_run_disabled"           # operator kill-switch
+NOT_RUN_MISSING = "not_run_missing"             # required rule produced no coverage row
 ERRORED = "errored"
 TIMED_OUT = "timed_out"
 
 # Statuses that permit "we looked and found nothing" for this rule.
 _CONCLUSIVE = frozenset({RAN})
+
+# Version of the coverage/verdict contract. Stored with every new result; a result
+# without this exact version cannot become CLEAN (legacy evidence is rescan-only).
+COVERAGE_POLICY_VERSION = "2026-11-29.strict-v1"
 
 # --- what the repo contains -------------------------------------------------------
 
@@ -269,6 +274,10 @@ CAPABILITIES: Dict[str, RuleCapability] = {
     ),
 }
 
+# The server-owned set of rules every new scan must account for. A missing row is not
+# "that check had nothing to do": it means the runner produced no evidence at all.
+REQUIRED_RULE_IDS = frozenset(CAPABILITIES)
+
 
 @dataclass
 class RuleCoverage:
@@ -461,28 +470,90 @@ def note_missing_engines(coverages: List[RuleCoverage], missing_by_rule: Dict[st
 def summarize(coverages: List[RuleCoverage], unexamined_count: int = 0) -> dict:
     """Roll per-rule coverage into the numbers a report headline needs.
 
-    ``clean`` is deliberately narrow: it is True only when every check reached a
-    conclusive result, found nothing, AND every file was actually read. A scan where
-    three checks could not run is not clean — it is inconclusive, and must say so.
-
-    ``unexamined_count`` closes the other half of that. Rule status alone described which
-    CHECKS ran, never which FILES they got to see, so a file the scan never read could sit
-    beside an "All clear" headline. That happened two ways — the scanned repository's own
-    ignore rules excluding it, and our size/count caps skipping it — which is one broken
-    invariant, not two bugs. Asserting it here means every future path that fails to read
-    something is covered by construction, without having to remember this rule again.
+    CLEAN is derived from the server-owned required-rule registry, never from row
+    count alone: every required rule needs exactly one conclusive row, no unknown or
+    duplicate rows may exist, and every file must have been read. A missing row is
+    reported explicitly as ``not_run_missing`` instead of simply shrinking the total.
     """
-    total = len(coverages)
-    conclusive = [c for c in coverages if c.is_conclusive]
-    findings = sum(c.findings for c in coverages)
-    every_rule_conclusive = total > 0 and len(conclusive) == total
+    grouped: Dict[str, List[RuleCoverage]] = {rule_id: [] for rule_id in REQUIRED_RULE_IDS}
+    unknown_rows: List[RuleCoverage] = []
+    for coverage in coverages:
+        if coverage.rule_id in grouped:
+            grouped[coverage.rule_id].append(coverage)
+        else:
+            unknown_rows.append(coverage)
+
+    conclusive_required = sum(
+        1
+        for rows in grouped.values()
+        if len(rows) == 1 and rows[0].is_conclusive
+    )
+    every_rule_conclusive = (
+        conclusive_required == len(REQUIRED_RULE_IDS)
+        and not unknown_rows
+    )
     everything_read = unexamined_count == 0
+    findings = sum(c.findings for c in coverages)
+    fully_covered = every_rule_conclusive and everything_read
+
+    display_rows = [c.to_dict() for c in coverages]
+    for rule_id, rows in grouped.items():
+        if rows:
+            continue
+        cap = CAPABILITIES[rule_id]
+        missing = RuleCoverage(
+            rule_id, cap.title, NOT_RUN_MISSING,
+            detail="required check produced no coverage row for this scan",
+        )
+        display_rows.append(missing.to_dict())
+
     return {
-        "rules_total": total,
-        "rules_ran": len(conclusive),
-        "rules_incomplete": total - len(conclusive),
-        "fully_covered": every_rule_conclusive and everything_read,
-        "clean": every_rule_conclusive and everything_read and findings == 0,
+        "rules_total": len(REQUIRED_RULE_IDS),
+        "rules_ran": conclusive_required,
+        "rules_incomplete": len(REQUIRED_RULE_IDS) - conclusive_required,
+        "fully_covered": fully_covered,
+        "clean": fully_covered and findings == 0,
         "unexamined_files": unexamined_count,
-        "rules": [c.to_dict() for c in coverages],
+        "unknown_rules": [c.rule_id for c in unknown_rows],
+        "policy_version": COVERAGE_POLICY_VERSION,
+        "rules": display_rows,
     }
+
+
+def is_coverage_conclusive(coverage: Optional[dict]) -> bool:
+    """Recompute conclusiveness from rows; never trust serialized booleans.
+
+    Used by the verdict gate. A missing/duplicate/unknown row, an old policy version,
+    any non-RAN status, or any unexamined file makes the whole result non-conclusive.
+    """
+    if not isinstance(coverage, dict):
+        return False
+    if coverage.get("policy_version") != COVERAGE_POLICY_VERSION:
+        return False
+    rows = coverage.get("rules")
+    if not isinstance(rows, list):
+        return False
+    ids = [row.get("rule_id") for row in rows if isinstance(row, dict)]
+    if len(ids) != len(rows) or len(ids) != len(set(ids)):
+        return False
+    if set(ids) != REQUIRED_RULE_IDS:
+        return False
+    if coverage.get("unexamined_files", 0) != 0:
+        return False
+    return all(row.get("status") == RAN for row in rows)
+
+
+def normalize_stored_analytics(analytics: Optional[dict], coverage: Optional[dict]) -> None:
+    """Downgrade a historical CLEAN claim that the current policy cannot prove.
+
+    Stored results are evidence, not source code: we do not rewrite history. A scan
+    produced under an older policy, or a scan whose own rows contradict its CLEAN
+    flag, is surfaced as UNVERIFIED with a ``legacy_unverified`` marker until rescanned.
+    """
+    if not isinstance(analytics, dict):
+        return
+    claims_clean = analytics.get("verdict") == "CLEAN" or analytics.get("clean") is True
+    if claims_clean and not is_coverage_conclusive(coverage):
+        analytics["verdict"] = "UNVERIFIED"
+        analytics["clean"] = False
+        analytics["legacy_unverified"] = True

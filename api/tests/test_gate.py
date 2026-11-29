@@ -16,8 +16,22 @@ from app.analyzers.base import (
 )
 from app.analyzers.simplify import check_simplify
 from app.checks import build_review_comments, format_review_comment
+from app.coverage import CAPABILITIES, RAN, RuleCoverage, summarize
 from app.gate import CONCLUSION, GateInput, Verdict, conclusion_for, decide
 from app.ingest import MAX_FILE_BYTES, read_zip, walk_dir
+
+
+def _coverage(*, override_rule: str = "", override_status: str = RAN) -> dict:
+    """A complete required-rule coverage rollup with one optional status override."""
+    rows = [
+        RuleCoverage(
+            rule_id,
+            capability.title,
+            override_status if rule_id == override_rule else RAN,
+        )
+        for rule_id, capability in CAPABILITIES.items()
+    ]
+    return summarize(rows)
 
 
 def _f(**kw):
@@ -47,19 +61,19 @@ def test_gate_failed_diff_is_unverified_neutral():
 
 
 def test_gate_clean_when_conclusive_and_zero_findings():
-    cov = {"rules": [{"rule_id": "SQG001", "status": "ran"}], "unexamined_files": 0}
+    cov = _coverage()
     assert decide(GateInput(findings=[], coverage=cov)) is Verdict.CLEAN
     assert conclusion_for(GateInput(findings=[], coverage=cov)) == "success"
 
 
 def test_gate_errored_rule_with_zero_findings_is_unverified():
-    cov = {"rules": [{"rule_id": "SQG001", "status": "errored"}], "unexamined_files": 0}
+    cov = _coverage(override_rule="SQG001", override_status="errored")
     assert decide(GateInput(findings=[], coverage=cov)) is Verdict.UNVERIFIED
     assert conclusion_for(GateInput(findings=[], coverage=cov)) == "neutral"
 
 
 def test_gate_proven_finding_beats_unverified():
-    cov = {"rules": [{"rule_id": "SQG004", "status": "timed_out"}], "unexamined_files": 0}
+    cov = _coverage(override_rule="SQG004", override_status="timed_out")
     assert decide(GateInput(findings=[_f()], coverage=cov, block_mode=False)) is Verdict.FLAGGED
     assert decide(
         GateInput(findings=[_f()], coverage=cov, block_mode=True, blocked_rules=["SQG001"])
