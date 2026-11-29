@@ -81,3 +81,68 @@ async def test_refresh_redis_state_logs_restore_once(monkeypatch):
     # Healthy path (was_down=False) -> never pings, stays False.
     assert await worker._refresh_redis_state(False) is False
     assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_retries_redis_failure_without_exiting(monkeypatch):
+    """CR-HARDENING: orphan recovery ran before the retry loop and could kill startup.
+
+    First two recovery attempts see a refused Redis connection; the third succeeds.
+    The worker must back off, survive, then run stale reconciliation.
+
+    Mutation probe (b), run 2026-11-29: narrowing the startup except tuple to
+    ValueError let ConnectionError escape and this test failed.
+    """
+    attempts = {"recover": 0, "reconcile": 0}
+
+    async def flaky_recover():
+        attempts["recover"] += 1
+        if attempts["recover"] < 3:
+            raise redis.exceptions.ConnectionError("redis refused")
+        return 2
+
+    async def reconcile():
+        attempts["reconcile"] += 1
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(worker, "recover_orphaned_jobs", flaky_recover)
+    monkeypatch.setattr(worker, "reconcile_stale_scans", reconcile)
+    monkeypatch.setattr(worker.asyncio, "sleep", no_sleep)
+
+    await worker._recover_startup_state()
+
+    assert attempts == {"recover": 3, "reconcile": 1}
+
+
+@pytest.mark.asyncio
+async def test_run_worker_calls_startup_recovery_before_any_poll(monkeypatch):
+    """Wiring guard: the retry helper is useless if run_worker skips it."""
+    class StopLoop(Exception):
+        pass
+
+    events = []
+
+    async def recovery():
+        events.append("recovery")
+
+    async def touch_heartbeat():
+        return None
+
+    async def redis_is_up():
+        return True
+
+    async def poll():
+        events.append("poll")
+        raise StopLoop()
+
+    monkeypatch.setattr(worker, "_recover_startup_state", recovery)
+    monkeypatch.setattr(worker, "touch_worker_heartbeat", touch_heartbeat)
+    monkeypatch.setattr(worker, "ping_redis", redis_is_up)
+    monkeypatch.setattr(worker, "_poll_for_job", poll)
+
+    with pytest.raises(StopLoop):
+        await worker.run_worker()
+
+    assert events == ["recovery", "poll"]

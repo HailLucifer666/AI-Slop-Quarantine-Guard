@@ -175,6 +175,42 @@ async def test_progress_update_also_renews_the_lease(db):
 
 
 @pytest.mark.asyncio
+async def test_stale_failure_cannot_overwrite_a_scan_completed_after_selection(db):
+    """TOCTOU: candidate selection and fail_scan used to be separate transactions.
+
+    The cleanup write must require status='running' at write time, so a worker that
+    completes the same scan after selection wins the race.
+
+    Mutation probe (a), run 2026-11-29: removing ``Scan.status == "running"`` from
+    fail_stale_scan made this test fail (the completed row was overwritten).
+    """
+    scan_id = await store.create_scan("local", "/tmp/x")
+    await store.mark_running(scan_id)
+    await _set_heartbeat(db, scan_id, store.STALE_LEASE_SECONDS + 60)
+    cutoff = datetime.utcnow() - timedelta(seconds=store.STALE_LEASE_SECONDS)
+
+    # Worker completes the valid result after the reconciler selected the id.
+    await store.complete_scan(
+        scan_id, {"analytics": {}, "findings": [], "skipped": [], "duration_ms": 1}
+    )
+    assert await store.fail_stale_scan(scan_id, cutoff, "stale lease") is False
+    assert (await store.get_scan(scan_id))["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_stale_failure_cannot_overwrite_a_renewed_heartbeat(db):
+    """A second TOCTOU branch: the row is still running, but its lease was renewed."""
+    scan_id = await store.create_scan("local", "/tmp/x")
+    await store.mark_running(scan_id)
+    await _set_heartbeat(db, scan_id, store.STALE_LEASE_SECONDS + 60)
+    cutoff = datetime.utcnow() - timedelta(seconds=store.STALE_LEASE_SECONDS)
+
+    await store.touch_scan_heartbeat(scan_id)  # renewal after candidate selection
+    assert await store.fail_stale_scan(scan_id, cutoff, "stale lease") is False
+    assert (await store.get_scan(scan_id))["status"] == "running"
+
+
+@pytest.mark.asyncio
 async def test_worker_heartbeat_roundtrip(db):
     assert await store.get_worker_heartbeat() is None  # nothing has ever reported in
     await store.touch_worker_heartbeat()

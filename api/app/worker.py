@@ -501,6 +501,42 @@ async def _refresh_redis_state(was_down: bool) -> bool:
     return was_down
 
 
+async def _recover_startup_state() -> None:
+    """Recover queued/stale state, treating Redis refusal as retryable at startup.
+
+    Orphan recovery used to run before the guarded polling loop, so a refused Redis
+    connection at process start escaped and killed the worker before any backoff or
+    startup ping. This boundary keeps startup inside the same soft-dependency
+    contract as polling: back off, rebuild a stale client when needed, retry.
+    """
+    failures = 0
+    while True:
+        try:
+            recovered = await recover_orphaned_jobs()
+            if recovered:
+                logger.warning("recovered %d orphaned job(s) from a previous crash", recovered)
+            # Jobs whose worker died mid-scan are not in a processing list any more,
+            # so recovery cannot see them — reconcile their stuck rows after Redis
+            # answers, before consuming anything new.
+            await reconcile_stale_scans()
+            return
+        except (
+            RedisUnavailable,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.TimeoutError,
+            OSError,
+        ) as exc:
+            failures += 1
+            logger.warning(
+                "Redis unavailable during startup recovery (attempt %d: %s) — backing off",
+                failures, type(exc).__name__,
+            )
+            await asyncio.sleep(_backoff_seconds(failures - 1))
+            if failures >= _REDIS_RESET_AFTER_FAILURES:
+                reset_redis_client()
+                failures = 0
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -510,14 +546,7 @@ async def run_worker() -> None:
     sitting in the processing list, recovered on the next startup, instead of the
     old plain BRPOP which discarded the job from Redis the instant it was popped.
     """
-    recovered = await recover_orphaned_jobs()
-    if recovered:
-        logger.warning("recovered %d orphaned job(s) from a previous crash", recovered)
-
-    # Jobs whose worker died mid-scan are not in the processing list any more, so
-    # recover_orphaned_jobs can't see them — their scan rows are simply stuck at
-    # "running". Fail them honestly before consuming anything new.
-    await reconcile_stale_scans()
+    await _recover_startup_state()
 
     logger.info("worker started, consuming %s + %s", WEBHOOK_QUEUE_KEY, SCAN_QUEUE_KEY)
 
