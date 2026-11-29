@@ -370,11 +370,11 @@ def test_the_rule_reports_a_python_repo_as_covered():
     assert coverage.covered == ["Python (1 files)"]
 
 
-def test_a_javascript_repo_is_reported_unsupported_not_clean():
-    from app.coverage import NOT_RUN_UNSUPPORTED, plan_rule, take_census
+def test_a_javascript_repo_marks_the_python_only_rule_not_applicable():
+    from app.coverage import NOT_APPLICABLE, plan_rule, take_census
 
     coverage = plan_rule("SQG009", take_census({"app.ts": "const x = 1\n"}))
-    assert coverage.status == NOT_RUN_UNSUPPORTED
+    assert coverage.status == NOT_APPLICABLE
     assert coverage.is_conclusive is False
 
 

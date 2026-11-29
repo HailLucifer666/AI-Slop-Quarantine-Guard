@@ -63,8 +63,9 @@ async def test_scan_job_records_shadow_block_without_blocking(scan_store, monkey
 
 
 @pytest.mark.asyncio
-async def test_scan_job_no_findings_records_coverage_not_a_clean_claim(scan_store, monkeypatch):
-    """A readme-only repo gives most checks nothing to read, so it isn't "clean"."""
+async def test_scan_job_readme_records_clean_only_for_applicable_checks(scan_store, monkeypatch):
+    """A readme-only repo is clean for the checks that can read it, and says how many
+    were not applicable. It must never claim all eight checks ran."""
     scan_id = await store.create_scan("local", "/clean")
     monkeypatch.setattr(worker, "ingest_codebase", lambda s, r: IngestResult(files={"README.md": "# hi\n"}, skipped=[], resolved_sha=None))
 
@@ -73,8 +74,10 @@ async def test_scan_job_no_findings_records_coverage_not_a_clean_claim(scan_stor
     row = await store.get_scan(scan_id)
     assert row["status"] == "completed"
     assert row["findings"] == []
-    assert row["analytics"]["clean"] is False
-    assert row["coverage"]["rules_incomplete"] > 0
+    assert row["analytics"]["clean"] is True
+    assert row["coverage"]["rules_applicable"] == 2
+    assert row["coverage"]["rules_not_applicable"] == 6
+    assert row["coverage"]["rules_incomplete"] == 0
 
 
 @pytest.mark.asyncio

@@ -69,14 +69,14 @@ def _coverage(ran: int, total: int) -> dict:
 
 def test_summary_clean_only_when_every_check_ran():
     out = format_check_run_summary([], coverage=_coverage(ran=7, total=7))
-    assert "All 7 checks ran and found nothing" in out
+    assert "All 7 applicable checks ran and found nothing" in out
 
 
 def test_summary_refuses_to_claim_all_clear_on_partial_coverage():
     """The core honesty rule: unrun checks must never render as a clean pass."""
     out = format_check_run_summary([], coverage=_coverage(ran=4, total=7))
     assert "All clear" not in out
-    assert "4 of 7 checks ran" in out
+    assert "4 of 7 applicable checks ran" in out
     assert "not a clean bill of health" in out
     # And the reader is told which ones were skipped, and what they missed.
     assert "not run — unsupported" in out

@@ -69,10 +69,12 @@ export interface Finding {
   remediation: Remediation | null
 }
 
-/** Status of one check on one scan. Only `ran` makes "found nothing" meaningful. */
+/** Status of one check on one scan. Only `ran` makes "found nothing" meaningful;
+ * `not_applicable` means the repository had nothing this check could read. */
 export type RuleStatus =
   | "ran"
   | "partial"
+  | "not_applicable"
   | "not_run_unsupported"
   | "not_run_engine_missing"
   | "not_run_disabled"
@@ -99,6 +101,10 @@ export interface RuleCoverage {
 export interface Coverage {
   rules_total: number
   rules_ran: number
+  /** Required checks that had nothing in this repository to read. They do not
+   * disqualify a clean result and are not counted as incomplete. */
+  rules_applicable?: number
+  rules_not_applicable?: number
   rules_incomplete: number
   fully_covered: boolean
   clean: boolean
@@ -158,6 +164,8 @@ export interface Analytics {
   fully_covered: boolean
   rules_ran: number
   rules_total: number
+  rules_applicable?: number
+  rules_not_applicable?: number
   rules_incomplete: number
   /** files_skipped + files_suppressed. Any value > 0 forces clean/fully_covered false. */
   unexamined_files: number

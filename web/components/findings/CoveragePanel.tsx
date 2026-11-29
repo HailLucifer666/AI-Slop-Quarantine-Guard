@@ -26,6 +26,7 @@ interface StatusStyle {
 const STATUS: Record<RuleStatus, StatusStyle> = {
   ran: { label: "Ran", color: "var(--sev-clean)", Icon: CheckCircle2, conclusive: true },
   partial: { label: "Partial", color: "var(--sev-medium)", Icon: AlertTriangle, conclusive: false },
+  not_applicable: { label: "Not applicable", color: "var(--text-faint)", Icon: CircleSlash, conclusive: false },
   not_run_unsupported: { label: "Not run · unsupported", color: "var(--text-faint)", Icon: CircleSlash, conclusive: false },
   not_run_engine_missing: { label: "Not run · engine missing", color: "var(--sev-medium)", Icon: CircleSlash, conclusive: false },
   not_run_disabled: { label: "Switched off", color: "var(--text-faint)", Icon: MinusCircle, conclusive: false },
@@ -53,13 +54,14 @@ export function CoveragePanel({ coverage }: { coverage: Coverage | null }) {
   }
 
   const incomplete = coverage.rules_incomplete
+  const applicable = coverage.rules_applicable ?? coverage.rules_total
 
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="wall-label">What was checked</h3>
         <span className="text-xs" style={{ color: incomplete > 0 ? "var(--sev-medium)" : "var(--sev-clean)" }}>
-          {coverage.rules_ran} of {coverage.rules_total} checks ran
+          {coverage.rules_ran} of {applicable} applicable checks ran
         </span>
       </div>
 

@@ -13,6 +13,7 @@ from typing import Optional
 from sqlalchemy import func, or_, select
 
 from app.analyzers.base import RULE_VERSION
+from app.coverage import is_coverage_conclusive, normalize_stored_analytics
 from app.db.models import AppSettings, AuditLog, Scan, WorkerHeartbeat
 from app.db.session import async_session
 
@@ -279,6 +280,9 @@ def _row_to_dict(scan: Scan, *, include_findings: bool = False) -> dict:
     groups_json = getattr(scan, "groups_json", None)
     progress_json = getattr(scan, "progress", None)
     engine_versions_json = getattr(scan, "engine_versions_json", None)
+    analytics = json.loads(scan.analytics_json) if scan.analytics_json else None
+    coverage = json.loads(coverage_json) if coverage_json else None
+    normalize_stored_analytics(analytics, coverage)
     data = {
         "id": scan.id,
         "source": scan.source,
@@ -288,8 +292,8 @@ def _row_to_dict(scan: Scan, *, include_findings: bool = False) -> dict:
         "files_skipped": scan.files_skipped,
         "duration_ms": scan.duration_ms,
         "error": scan.error,
-        "analytics": json.loads(scan.analytics_json) if scan.analytics_json else None,
-        "coverage": json.loads(coverage_json) if coverage_json else None,
+        "analytics": analytics,
+        "coverage": coverage,
         "groups": json.loads(groups_json) if groups_json else None,
         "progress": json.loads(progress_json) if progress_json else None,
         # Provenance — what was analyzed, so the result can be re-derived and checked.
@@ -387,14 +391,15 @@ async def summarize_scans(since: Optional[datetime] = None) -> dict:
         a = json.loads(row.analytics_json) if row.analytics_json else None
         if not a:
             continue
+        coverage = json.loads(row.coverage_json) if row.coverage_json else None
+        normalize_stored_analytics(a, coverage)
         total_findings += a.get("total_findings", 0)
         certain_total += a.get("by_confidence", {}).get("CERTAIN", 0)
-        # "clean" now means every check ran and found nothing (app.coverage.summarize).
-        # Scans stored before coverage existed have clean=False, which understates the
-        # pass rate — preferable to counting an unverified scan as a pass.
-        if a.get("clean"):
+        # A clean count requires a current, row-verifiable coverage contract; old
+        # contradictory CLEAN JSON is normalized above and cannot enter the numerator.
+        if a.get("clean") and is_coverage_conclusive(coverage):
             clean_count += 1
-        if a.get("rules_incomplete"):
+        if a.get("rules_incomplete") or a.get("legacy_unverified"):
             incomplete_count += 1
         for rule_id, n in a.get("by_rule", {}).items():
             by_rule[rule_id] = by_rule.get(rule_id, 0) + n

@@ -285,6 +285,27 @@ def extract_dependency_names(filename: str, content: str) -> List[str]:
     return []
 
 
+def manifest_parse_error(filename: str, content: str) -> Optional[str]:
+    """Return why a recognized name-based manifest cannot be read, else None.
+
+    SQG001/SQG005 consume ``extract_dependency_names``. A malformed package.json,
+    pyproject.toml or Cargo.toml must not look like a manifest declaring no packages;
+    coverage uses this outcome to mark those rules partial (CR-HARDENING finding 6).
+    Unsupported filenames are inert, not failures.
+    """
+    base = filename.rsplit("/", 1)[-1]
+    if base not in MANIFEST_ECOSYSTEM:
+        return None
+    if not content.strip():
+        return f"{base} is empty"
+    try:
+        extract_dependency_names(filename, content)
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError, ValueError, AttributeError, TypeError) as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return f"cannot parse {base}: {detail[:180]}"
+    return None
+
+
 # --- Lockfiles (Sprint B) ---------------------------------------------------
 # Lockfiles pin the *fully resolved* dependency tree (transitive included) to
 # exact versions. That makes them ideal for the vulnerability scanner (SQG004),
@@ -333,8 +354,13 @@ def lockfile_ecosystem(filename: str) -> str | None:
 def _parse_toml_packages(content: str) -> List[Tuple[str, str]]:
     """Read the ``[[package]]`` array shared by poetry.lock and Cargo.lock."""
     data = tomllib.loads(content)
+    packages = data.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("unrecognized TOML lockfile schema")
     pins: List[Tuple[str, str]] = []
-    for pkg in data.get("package", []):
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
         name = pkg.get("name")
         version = pkg.get("version")
         if isinstance(name, str) and isinstance(version, str):
@@ -374,7 +400,8 @@ def parse_package_lock_json(content: str) -> List[Tuple[str, str]]:
     deps = data.get("dependencies")  # lockfileVersion 1
     if isinstance(deps, dict):
         _walk_npm_v1(deps, pins)
-    return pins
+        return pins
+    raise ValueError("unrecognized package-lock.json schema")
 
 
 def _yarn_name(spec: str) -> str:
@@ -389,15 +416,19 @@ def parse_yarn_lock(content: str) -> List[Tuple[str, str]]:
     """Extract pinned (name, version) from a yarn.lock (classic v1 + berry)."""
     pins: List[Tuple[str, str]] = []
     current: str | None = None
+    saw_header = False
     for line in content.splitlines():
         if line and not line[0].isspace() and not line.startswith("#"):
             header = line.rstrip(":").strip()
             current = _yarn_name(header.split(",")[0])
+            saw_header = True
             continue
         m = _YARN_VERSION_RE.match(line)
         if m and current and current != "__metadata":
             pins.append((current, m.group(1)))
             current = None
+    if content.strip() and not saw_header:
+        raise ValueError("unrecognized yarn.lock schema")
     return pins
 
 
@@ -408,6 +439,8 @@ def parse_pnpm_lock_yaml(content: str) -> List[Tuple[str, str]]:
       - v9: ``  lodash@4.17.23:`` or ``  '@babel/core@7.24.0':``
       - v6: ``  /lodash@4.17.23:`` or ``  /@babel/core@7.24.0(peer@1.0.0):``
     """
+    if content.strip() and not re.search(r"(?m)^(?:packages|importers):\s*$", content):
+        raise ValueError("unrecognized pnpm-lock.yaml schema")
     pins: List[Tuple[str, str]] = []
     seen: set[Tuple[str, str]] = set()
     in_packages = False
@@ -448,7 +481,7 @@ def parse_bun_lock(content: str) -> List[Tuple[str, str]]:
     data = json.loads(cleaned)
     packages = data.get("packages")
     if not isinstance(packages, dict):
-        return []
+        raise ValueError("unrecognized bun.lock schema")
     pins: List[Tuple[str, str]] = []
     seen: set[Tuple[str, str]] = set()
     for _key, entry in packages.items():
@@ -465,29 +498,45 @@ def parse_bun_lock(content: str) -> List[Tuple[str, str]]:
     return pins
 
 
-def extract_pinned_lockfile(filename: str, content: str) -> List[Tuple[str, str]]:
-    """Dispatch to the right lockfile parser; return pinned (name, version) pairs.
+def _parse_error(base: str, exc: Exception) -> ManifestPins:
+    """One explicit parse-failure record, never an empty successful-looking result."""
+    detail = str(exc).strip() or type(exc).__name__
+    return ManifestPins(unresolved=1, parse_error=f"cannot parse {base}: {detail[:180]}")
 
-    A malformed lockfile yields ``[]`` (stay silent — never guess), preserving the
-    zero-false-positive bar the analyzers rely on.
+
+def extract_pinned_lockfile(filename: str, content: str) -> ManifestPins:
+    """Dispatch to the right lockfile parser; return pins plus parse uncertainty.
+
+    A recognized lockfile that cannot be read is NOT the same as a lockfile with no
+    dependencies. It carries ``unresolved >= 1`` and a reason so coverage can mark the
+    rule partial and the verdict cannot become CLEAN (CR-HARDENING finding 6).
+    Unknown files remain inert, not failures.
     """
     base = filename.rsplit("/", 1)[-1]
+    recognized = base in LOCKFILE_ECOSYSTEM
+    if not recognized:
+        return ManifestPins()
+    # go.sum is deliberately absent from LOCKFILE_ECOSYSTEM: it is a checksum ledger
+    # for the module graph, not the selected build list, so it is not a version source
+    # and an empty one is not a parse failure.
+    if not content.strip():
+        return ManifestPins(unresolved=1, parse_error=f"{base} is empty")
     try:
         if base in ("poetry.lock", "Cargo.lock", "uv.lock"):
-            return _parse_toml_packages(content)
+            return ManifestPins(pins=_parse_toml_packages(content))
         if base == "package-lock.json":
-            return parse_package_lock_json(content)
+            return ManifestPins(pins=parse_package_lock_json(content))
         if base == "yarn.lock":
-            return parse_yarn_lock(content)
+            return ManifestPins(pins=parse_yarn_lock(content))
         if base == "pnpm-lock.yaml":
-            return parse_pnpm_lock_yaml(content)
+            return ManifestPins(pins=parse_pnpm_lock_yaml(content))
         if base == "bun.lock":
-            return parse_bun_lock(content)
+            return ManifestPins(pins=parse_bun_lock(content))
         if base in _EXTRA_LOCKFILE_PARSERS:
-            return _EXTRA_LOCKFILE_PARSERS[base](content).pins
-    except (tomllib.TOMLDecodeError, json.JSONDecodeError, ValueError, AttributeError):
-        return []
-    return []
+            return _EXTRA_LOCKFILE_PARSERS[base](content)
+    except (tomllib.TOMLDecodeError, json.JSONDecodeError, ValueError, AttributeError, TypeError) as exc:
+        return _parse_error(base, exc)
+    return ManifestPins()
 
 
 # --- Ecosystems we can version but not yet name-check ------------------------------
@@ -541,22 +590,27 @@ def versioned_manifest_ecosystem(filename: str) -> str | None:
 
 
 def parse_pins(filename: str, content: str) -> ManifestPins:
-    """Pins plus unresolved count for any file in the newly supported ecosystems.
+    """Pins plus unresolved/parse-error state for every supported dependency file.
 
-    Returns an empty result for anything else, including the pypi/npm/crates files whose
-    pins are read elsewhere — this is the extension point, not a replacement for them.
-    A parse failure yields no pins and no unresolved count: an unparseable file is a
-    silence we report through coverage, never a guess.
+    This is the single outcome API: lockfiles route through
+    :func:`extract_pinned_lockfile`, and versioned manifests (go.mod, pom.xml,
+    build.gradle, *.csproj) route through their parser. An unparseable file carries
+    ``parse_error`` rather than masquerading as a successful empty result.
     """
     base = filename.rsplit("/", 1)[-1]
-    parser = _VERSIONED_PARSERS.get(base) or _EXTRA_LOCKFILE_PARSERS.get(base)
+    if base in LOCKFILE_ECOSYSTEM:
+        return extract_pinned_lockfile(filename, content)
+
+    parser = _VERSIONED_PARSERS.get(base)
     if parser is None:
         dot = base.rfind(".")
         if dot > 0 and base[dot:].lower() in VERSIONED_MANIFEST_SUFFIXES:
             parser = parse_csproj
     if parser is None:
         return ManifestPins()
+    if not content.strip():
+        return ManifestPins(unresolved=1, parse_error=f"{base} is empty")
     try:
         return parser(content)
-    except (json.JSONDecodeError, ValueError, AttributeError):
-        return ManifestPins()
+    except (json.JSONDecodeError, ValueError, AttributeError, TypeError) as exc:
+        return _parse_error(base, exc)

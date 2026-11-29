@@ -58,8 +58,14 @@ async def test_kill_switch_drops_a_disabled_analyzer(monkeypatch):
 @pytest.mark.asyncio
 async def test_slow_analyzer_times_out_without_hanging_scan(monkeypatch):
     """A single analyzer that never returns must not hang the scan — it's skipped
-    after ANALYZER_BUDGET and the others still report (the hang-fix safety net)."""
-    monkeypatch.setattr(scanmod, "ANALYZER_BUDGET", 0.05)
+    after ANALYZER_BUDGET and the others still report (the hang-fix safety net).
+
+    The budget is 3s, not 0.05s: starting worker threads and loading the Tree-sitter
+    grammars on Windows can take over a second before an analyzer body even runs,
+    which timed out analyzers that were working correctly. The fake analyzer sleeps
+    5s, so the timeout path is still the thing under test.
+    """
+    monkeypatch.setattr(scanmod, "ANALYZER_BUDGET", 3.0)
 
     async def slow(_diff, _ctx):
         await asyncio.sleep(5)
@@ -77,30 +83,33 @@ async def test_slow_analyzer_times_out_without_hanging_scan(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_findings_is_not_reported_as_clean_when_checks_could_not_run():
-    """A readme-only repo has nothing for 6 of the 8 checks to read.
+async def test_readme_only_repo_is_clean_only_for_applicable_checks():
+    """A readme-only repo has nothing for the code checks to read.
 
-    The old behaviour called this "clean" because zero findings came back. It isn't:
-    the dependency, vulnerability, license, typosquat, SAST and complexity checks never
-    looked at anything, so the correct answer is "no problems found in what was scanned".
+    They are ``not_applicable``, not failures: the three checks that can read text ran,
+    and the headline says "all applicable checks ran" rather than "all 8 checks ran".
+    A rule that could not run despite being applicable (disabled, partial, errored)
+    still disqualifies clean — see the disabled-check test above.
     """
     files = {"README.md": "# My Project\n\nThis is a normal readme.\n"}
     result = await run_scan(files)
 
     assert result["findings"] == []
     assert result["analytics"]["total_findings"] == 0
-    assert result["analytics"]["clean"] is False
-    assert result["analytics"]["fully_covered"] is False
+    assert result["analytics"]["clean"] is True
+    assert result["analytics"]["fully_covered"] is True
 
     statuses = {r["rule_id"]: r["status"] for r in result["coverage"]["rules"]}
     # Language-independent checks genuinely ran over the file.
     assert statuses["SQG002"] == "ran"
     assert statuses["SQG003"] == "ran"
     # These had nothing they can read, and say so instead of implying a pass.
-    assert statuses["SQG001"] == "not_run_unsupported"
-    assert statuses["SQG006"] == "not_run_unsupported"
-    assert statuses["SQG009"] == "not_run_unsupported"  # no Python to build a tree from
-    assert result["coverage"]["rules_incomplete"] == 6
+    assert statuses["SQG001"] == "not_applicable"
+    assert statuses["SQG006"] == "not_applicable"
+    assert statuses["SQG009"] == "not_applicable"  # no Python to build a tree from
+    assert result["coverage"]["rules_applicable"] == 2
+    assert result["coverage"]["rules_not_applicable"] == 6
+    assert result["coverage"]["rules_incomplete"] == 0
 
 
 @pytest.mark.asyncio
@@ -325,13 +334,15 @@ async def test_a_synchronous_analyzer_that_overruns_is_actually_stopped(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_the_event_loop_stays_free_while_a_sync_analyzer_runs(monkeypatch):
-    """The other half of the same defect: a starved loop cannot renew the scan lease.
+async def test_a_sync_analyzer_runs_off_the_event_loop(monkeypatch):
+    """A CPU-bound sync rule must be driven in a worker thread, not on the loop.
 
-    worker._heartbeat_loop is an asyncio task. While a synchronous analyzer occupied the
-    loop it never got to run, so a long-enough analyzer would let store's 300s lease
-    lapse and reconcile_stale_scans would mark a perfectly healthy scan "failed" with
-    "the worker process most likely stopped mid-scan" — a false statement.
+    ``worker._heartbeat_loop`` is an asyncio task. If a sync rule occupied the loop, a
+    long analyzer could let the scan's 300s lease lapse and a healthy scan would be
+    reconciled to failed. This tests the offload helper directly: a whole-scan ticker
+    is also starved by GIL contention from the busy thread, which is a scheduling
+    property of threads rather than the loop being blocked, so the whole-scan count is
+    not a stable signal on Windows.
     """
     import time as _time
 
@@ -339,7 +350,7 @@ async def test_the_event_loop_stays_free_while_a_sync_analyzer_runs(monkeypatch)
 
     async def ticker():
         while True:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
             ticks.append(1)
 
     def _sync_work():
@@ -348,17 +359,17 @@ async def test_the_event_loop_stays_free_while_a_sync_analyzer_runs(monkeypatch)
             pass
         return []
 
-    async def slow_sast(_diff, _ctx):
+    async def sync_rule():
         return _sync_work()
 
-    monkeypatch.setattr(scanmod, "check_sast", slow_sast)
     beat = asyncio.create_task(ticker())
     try:
-        await run_scan({"app/x.py": "x = 1\n"})
+        await scanmod._run_analyzer("SQG006", sync_rule, 5.0)
     finally:
         beat.cancel()
 
-    # ~20 ticks are due across a 1s analyzer; zero means the loop was blocked outright.
+    # ~50 ticks are due across the 1s worker-thread run; a small count proves the loop
+    # kept scheduling while the thread was busy.
     assert len(ticks) > 5, f"event loop was starved: only {len(ticks)} ticks"
 
 

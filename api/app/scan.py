@@ -15,7 +15,7 @@ import logging
 import time
 from typing import Awaitable, Callable, Dict, List, Optional
 
-from app.analyzers.base import Confidence, Finding, finalize
+from app.analyzers.base import Confidence, CoverageIssue, Finding, finalize
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
@@ -34,6 +34,7 @@ from app.coverage import (
     NOT_RUN_UNSUPPORTED,
     TIMED_OUT,
     RuleCoverage,
+    note_analyzer_issues,
     note_missing_engines,
     plan_rule,
     summarize,
@@ -264,14 +265,14 @@ async def run_scan(
     # (phase label, rule id, thunk) — keep the analyzer order stable; the index is
     # the progress. ``rule_id`` lets the kill-switch drop a disabled analyzer.
     analyzers: List[tuple] = [
-        ("dependencies", "SQG001", lambda: check_dependencies(diff, repo_context)),
-        ("placeholders", "SQG003", lambda: check_placeholders(diff, repo_context)),
-        ("secrets", "SQG002", lambda: check_secrets(diff, repo_context)),
-        ("vulnerabilities", "SQG004", lambda: check_vulnerabilities(diff, repo_context, fetch_file=fetch4, query_batch=query_batch)),
-        ("sast", "SQG006", lambda: check_sast(diff, repo_context)),
-        ("licenses", "SQG005", lambda: check_licenses(diff, repo_context, fetch_file=fetch4, fetch_license=fetch_license)),
-        ("typosquat", "SQG007", lambda: check_typosquat(diff, repo_context)),
-        ("simplify", "SQG009", lambda: check_simplify(diff, repo_context)),
+        ("dependencies", "SQG001", lambda ctx: check_dependencies(diff, ctx)),
+        ("placeholders", "SQG003", lambda ctx: check_placeholders(diff, ctx)),
+        ("secrets", "SQG002", lambda ctx: check_secrets(diff, ctx)),
+        ("vulnerabilities", "SQG004", lambda ctx: check_vulnerabilities(diff, ctx, fetch_file=fetch4, query_batch=query_batch)),
+        ("sast", "SQG006", lambda ctx: check_sast(diff, ctx)),
+        ("licenses", "SQG005", lambda ctx: check_licenses(diff, ctx, fetch_file=fetch4, fetch_license=fetch_license)),
+        ("typosquat", "SQG007", lambda ctx: check_typosquat(diff, ctx)),
+        ("simplify", "SQG009", lambda ctx: check_simplify(diff, ctx)),
     ]
     disabled = settings.disabled_analyzer_ids
     total = len(analyzers)
@@ -311,8 +312,10 @@ async def run_scan(
 
         rule_started = time.monotonic()
         produced: List[Finding] = []
+        issues: List[CoverageIssue] = []
+        scoped_context = {**repo_context, "coverage_issues": issues}
         try:
-            produced = await _run_analyzer(rule_id, run, ANALYZER_BUDGET)
+            produced = await _run_analyzer(rule_id, lambda: run(scoped_context), ANALYZER_BUDGET)
             coverage.findings = len(produced)
         except asyncio.TimeoutError:
             coverage.status = TIMED_OUT
@@ -322,6 +325,7 @@ async def run_scan(
             coverage.status = ERRORED
             coverage.detail = f"failed with an internal error: {exc}"[:300]
             logger.exception("analyzer %s (%s) failed", phase, rule_id)
+        note_analyzer_issues(coverage, issues)
         coverage.duration_ms = int((time.monotonic() - rule_started) * 1000)
         completed_count += 1
         return produced, coverage

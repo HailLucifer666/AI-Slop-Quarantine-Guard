@@ -164,7 +164,7 @@ version = "2.31.0"
 name = "urllib3"
 version = "2.0.7"
 """
-    assert extract_pinned_lockfile("poetry.lock", content) == [
+    assert extract_pinned_lockfile("poetry.lock", content).pins == [
         ("requests", "2.31.0"),
         ("urllib3", "2.0.7"),
     ]
@@ -180,7 +180,7 @@ version = "1.0.193"
 name = "tokio"
 version = "1.35.0"
 """
-    assert extract_pinned_lockfile("Cargo.lock", content) == [
+    assert extract_pinned_lockfile("Cargo.lock", content).pins == [
         ("serde", "1.0.193"),
         ("tokio", "1.35.0"),
     ]
@@ -198,7 +198,7 @@ def test_parse_package_lock_v3():
   }
 }
 """
-    pins = extract_pinned_lockfile("package-lock.json", content)
+    pins = extract_pinned_lockfile("package-lock.json", content).pins
     assert ("lodash", "4.17.21") in pins
     assert ("@scope/pkg", "2.3.4") in pins
     assert ("b", "0.1.0") in pins        # nested transitive, name from last segment
@@ -217,7 +217,7 @@ def test_parse_package_lock_v1():
   }
 }
 """
-    pins = extract_pinned_lockfile("package-lock.json", content)
+    pins = extract_pinned_lockfile("package-lock.json", content).pins
     assert ("lodash", "4.17.4") in pins
     assert ("express", "4.18.2") in pins
     assert ("accepts", "1.3.8") in pins  # nested dependency walked
@@ -234,7 +234,7 @@ lodash@^4.17.4:
   version "4.17.21"
   resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"
 '''
-    pins = extract_pinned_lockfile("yarn.lock", content)
+    pins = extract_pinned_lockfile("yarn.lock", content).pins
     assert ("@babel/core", "7.1.0") in pins
     assert ("lodash", "4.17.21") in pins
 
@@ -249,7 +249,7 @@ __metadata:
   version: 4.17.21
   resolution: "lodash@npm:4.17.21"
 '''
-    pins = extract_pinned_lockfile("yarn.lock", content)
+    pins = extract_pinned_lockfile("yarn.lock", content).pins
     assert ("lodash", "4.17.21") in pins
     assert all(name != "__metadata" for name, _ in pins)
 
@@ -269,14 +269,25 @@ def test_go_sum_is_not_a_pinned_source():
         "github.com/foo/bar v1.2.3/go.mod h1:def=\n"
         "golang.org/x/crypto v0.13.0 h1:ghi=\n"
     )
-    assert extract_pinned_lockfile("go.sum", content) == []
+    result = extract_pinned_lockfile("go.sum", content)
+    assert result.pins == []
+    # go.sum is not recognized, so its absence of pins is not a parse failure.
+    assert result.parse_error is None
 
 
-def test_malformed_lockfile_is_silent():
-    # Can't parse → empty, never a guess (protects the zero-FP bar).
-    assert extract_pinned_lockfile("package-lock.json", "{ not json") == []
-    assert extract_pinned_lockfile("Cargo.lock", "= = =") == []
-    assert extract_pinned_lockfile("unknown.lock", "whatever") == []
+def test_malformed_lockfile_is_an_explicit_parse_failure():
+    # Unreadable input must not look like a valid lockfile with zero dependencies.
+    for name, content in (
+        ("package-lock.json", "{ not json"),
+        ("Cargo.lock", "= = ="),
+        ("unknown.lock", "whatever"),
+    ):
+        result = extract_pinned_lockfile(name, content)
+        assert result.pins == []
+        if name == "unknown.lock":
+            assert result.parse_error is None and result.unresolved == 0
+        else:
+            assert result.parse_error and result.unresolved >= 1
 
 
 # --- collect_workspace_names (SQG001 workspace-internal downgrade) ----------

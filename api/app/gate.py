@@ -18,6 +18,7 @@ from typing import Iterable, List, Optional
 
 from app.analyzers.base import Finding
 from app.checks import would_block_findings
+from app.coverage import is_coverage_conclusive
 
 
 class Verdict(str, Enum):
@@ -49,15 +50,13 @@ class GateInput:
 
 
 def _has_incomplete_failure(coverage: Optional[dict]) -> bool:
-    """True if any rule errored or timed out, or files were left unexamined."""
-    if not coverage:
-        return False
-    if coverage.get("unexamined_files", 0) > 0:
-        return True
-    for rule in coverage.get("rules") or []:
-        if rule.get("status") in ("errored", "timed_out"):
-            return True
-    return False
+    """True unless the result is conclusive under the versioned coverage contract.
+
+    The predicate delegates to the server-owned registry: missing/duplicate/unknown
+    rows, every non-RAN status, unexamined files, and legacy unversioned coverage all
+    fail closed. No second hand-kept status list lives here.
+    """
+    return not is_coverage_conclusive(coverage)
 
 
 def decide(inp: GateInput) -> Verdict:

@@ -20,11 +20,13 @@ Nothing here decides anything. It records what happened so the report can be hon
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
+from app.analyzers.base import CoverageIssue
 from app.manifests import (
     LOCKFILE_ECOSYSTEM,
     MANIFEST_ECOSYSTEM,
+    manifest_parse_error,
     parse_pins,
     versioned_manifest_ecosystem,
 )
@@ -34,14 +36,20 @@ from app.manifests import (
 # any of them in with RAN is how a blind spot gets sold as a clean bill of health.
 RAN = "ran"
 PARTIAL = "partial"                             # ran, but not over everything it saw
-NOT_RUN_UNSUPPORTED = "not_run_unsupported"     # nothing in the repo this check can read
+NOT_RUN_UNSUPPORTED = "not_run_unsupported"     # legacy: nothing in the repo this check could read
+NOT_APPLICABLE = "not_applicable"               # nothing in this repository for the check to read
 NOT_RUN_ENGINE_MISSING = "not_run_engine_missing"  # required binary absent (Phase 4)
 NOT_RUN_DISABLED = "not_run_disabled"           # operator kill-switch
+NOT_RUN_MISSING = "not_run_missing"             # required rule produced no coverage row
 ERRORED = "errored"
 TIMED_OUT = "timed_out"
 
 # Statuses that permit "we looked and found nothing" for this rule.
 _CONCLUSIVE = frozenset({RAN})
+
+# Version of the coverage/verdict contract. Stored with every new result; a result
+# without this exact version cannot become CLEAN (legacy evidence is rescan-only).
+COVERAGE_POLICY_VERSION = "2026-11-29.strict-v1"
 
 # --- what the repo contains -------------------------------------------------------
 
@@ -121,6 +129,10 @@ class Census:
     # Ecosystems with at least one manifest declaring a version range, or a dependency
     # whose version this file alone cannot resolve.
     range_ecosystems: set = field(default_factory=set)
+    # Recognized dependency files that could not be parsed at all. This is stronger
+    # than a version range: even the declared dependency set is unknown. Values are
+    # the parser's human-readable reason, consumed by the coverage detail.
+    parse_failures: Dict[str, str] = field(default_factory=dict)
 
     @property
     def ecosystems(self) -> set:
@@ -152,14 +164,20 @@ def take_census(files: Dict[str, str]) -> Census:
         if base in MANIFEST_ECOSYSTEM:
             ecosystem = MANIFEST_ECOSYSTEM[base]
             census.manifests[path] = ecosystem
+            error = manifest_parse_error(path, files[path])
+            if error:
+                census.parse_failures[path] = error
             if _declares_ranges(files[path], ecosystem):
                 census.range_ecosystems.add(ecosystem)
         elif base in LOCKFILE_ECOSYSTEM:
             ecosystem = LOCKFILE_ECOSYSTEM[base]
             census.lockfiles[path] = ecosystem
+            outcome = parse_pins(path, files[path])
+            if outcome.parse_error:
+                census.parse_failures[path] = outcome.parse_error
             # Bundler GIT/PATH gems and branch-pinned Composer packages have no
             # queryable release version even though the lockfile is fully readable.
-            if parse_pins(path, files[path]).unresolved:
+            if outcome.unresolved:
                 census.range_ecosystems.add(ecosystem)
         elif base in _UNSUPPORTED_MANIFESTS:
             census.unreadable_manifests[path] = _UNSUPPORTED_MANIFESTS[base]
@@ -167,9 +185,12 @@ def take_census(files: Dict[str, str]) -> Census:
             versioned_eco = versioned_manifest_ecosystem(path)
             if versioned_eco:
                 census.versioned_manifests[path] = versioned_eco
+                outcome = parse_pins(path, files[path])
+                if outcome.parse_error:
+                    census.parse_failures[path] = outcome.parse_error
                 # A Gradle version catalog, an inherited Maven property or a NuGet
                 # range means some dependency in this file has no determinable version.
-                if parse_pins(path, files[path]).unresolved:
+                if outcome.unresolved:
                     census.range_ecosystems.add(versioned_eco)
 
     # An ecosystem covered by one file is not "unreadable" because another of its files
@@ -254,6 +275,10 @@ CAPABILITIES: Dict[str, RuleCapability] = {
     ),
 }
 
+# The server-owned set of rules every new scan must account for. A missing row is not
+# "that check had nothing to do": it means the runner produced no evidence at all.
+REQUIRED_RULE_IDS = frozenset(CAPABILITIES)
+
 
 @dataclass
 class RuleCoverage:
@@ -291,6 +316,25 @@ class RuleCoverage:
         }
 
 
+def note_analyzer_issues(coverage: RuleCoverage, issues: Iterable[CoverageIssue]) -> None:
+    """Make any analyzer-reported uncertainty sticky on the rule's coverage row.
+
+    Issues are not findings: they never create FLAGGED or BLOCKED. They downgrade a
+    would-be conclusive row to PARTIAL, so an outage or truncation can only move the
+    verdict toward UNVERIFIED. Timed-out/errored states remain stronger and unchanged.
+    """
+    issue_list = list(issues)
+    if not issue_list:
+        return
+    if coverage.status in (RAN, PARTIAL):
+        coverage.status = PARTIAL
+    details = [f"{issue.code}: {issue.detail}" for issue in issue_list]
+    note = "; ".join(details)
+    coverage.detail = f"{coverage.detail}; {note}" if coverage.detail else note
+    for issue in issue_list:
+        coverage.not_covered.extend(issue.affected)
+
+
 def _describe_languages(census: Census, languages: frozenset) -> List[str]:
     return [
         f"{lang} ({census.language_files[lang]} files)"
@@ -315,7 +359,7 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
     if cap.language_independent:
         coverage.covered = [f"all text files ({census.files_total})"]
         if census.files_total == 0:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = "no readable files were ingested"
         return coverage
 
@@ -328,7 +372,7 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
             f"{lang} ({n} files)" for lang, n in sorted(uncovered.items(), key=lambda kv: -kv[1])
         ]
         if not coverage.covered:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = (
                 "this check only reads " + ", ".join(sorted(cap.languages))
                 + "; none were found in this repository"
@@ -344,10 +388,34 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
         missing = (census.ecosystems - cap.ecosystems) | census.unreadable_ecosystems
         coverage.not_covered = sorted(missing)
         if not present:
-            coverage.status = NOT_RUN_UNSUPPORTED
+            coverage.status = NOT_APPLICABLE
             coverage.detail = (
                 "no dependency manifest this check understands was found (it reads "
                 + ", ".join(sorted(cap.ecosystems)) + ")"
+            )
+            return coverage
+
+        # A recognized dependency file that could not be parsed tells us nothing about
+        # its contents. Name-based rules are affected by unreadable manifests in their
+        # ecosystems; SQG004 is affected by every exact-version source.
+        failed_files = sorted(
+            path for path in census.parse_failures
+            if (path in census.manifests or cap.needs_exact_versions)
+            and (
+                census.manifests.get(path)
+                or census.lockfiles.get(path)
+                or census.versioned_manifests.get(path)
+            ) in present
+        )
+        if failed_files:
+            coverage.status = PARTIAL
+            coverage.not_covered = sorted(set(coverage.not_covered) | {
+                f"{path} (parse failed: {census.parse_failures[path]})"
+                for path in failed_files
+            })
+            coverage.detail = (
+                f"{len(failed_files)} recognized dependency file(s) could not be parsed, "
+                "so their declared dependencies and versions are unknown"
             )
             return coverage
 
@@ -403,28 +471,117 @@ def note_missing_engines(coverages: List[RuleCoverage], missing_by_rule: Dict[st
 def summarize(coverages: List[RuleCoverage], unexamined_count: int = 0) -> dict:
     """Roll per-rule coverage into the numbers a report headline needs.
 
-    ``clean`` is deliberately narrow: it is True only when every check reached a
-    conclusive result, found nothing, AND every file was actually read. A scan where
-    three checks could not run is not clean — it is inconclusive, and must say so.
-
-    ``unexamined_count`` closes the other half of that. Rule status alone described which
-    CHECKS ran, never which FILES they got to see, so a file the scan never read could sit
-    beside an "All clear" headline. That happened two ways — the scanned repository's own
-    ignore rules excluding it, and our size/count caps skipping it — which is one broken
-    invariant, not two bugs. Asserting it here means every future path that fails to read
-    something is covered by construction, without having to remember this rule again.
+    CLEAN is derived from the server-owned required-rule registry, never from row
+    count alone: every required rule needs exactly one row, no unknown or duplicate
+    rows may exist, every APPLICABLE rule must be conclusive, and every file must have
+    been read. A rule with nothing in this repository to read is ``not_applicable``
+    and does not disqualify a clean result; a rule excluded by truncation is
+    ``partial`` and does. A missing row is reported explicitly as ``not_run_missing``
+    instead of simply shrinking the total.
     """
-    total = len(coverages)
-    conclusive = [c for c in coverages if c.is_conclusive]
-    findings = sum(c.findings for c in coverages)
-    every_rule_conclusive = total > 0 and len(conclusive) == total
+    grouped: Dict[str, List[RuleCoverage]] = {rule_id: [] for rule_id in REQUIRED_RULE_IDS}
+    unknown_rows: List[RuleCoverage] = []
+    for coverage in coverages:
+        if coverage.rule_id in grouped:
+            grouped[coverage.rule_id].append(coverage)
+        else:
+            unknown_rows.append(coverage)
+
+    applicable = 0
+    conclusive = 0
+    not_applicable = 0
+    incomplete = 0
+    # A required rule with zero or duplicate rows is a broken registry, not a rule
+    # that happens to be absent from the denominator.
+    structure_ok = True
+    for rows in grouped.values():
+        if len(rows) != 1:
+            structure_ok = False
+            incomplete += 1  # missing or duplicate: one unresolved requirement
+            continue
+        row = rows[0]
+        if row.status == NOT_APPLICABLE:
+            not_applicable += 1
+            continue
+        applicable += 1
+        if row.is_conclusive:
+            conclusive += 1
+        else:
+            incomplete += 1
+    every_rule_conclusive = (
+        structure_ok
+        and not unknown_rows
+        and applicable > 0
+        and conclusive == applicable
+    )
     everything_read = unexamined_count == 0
+    findings = sum(c.findings for c in coverages)
+    fully_covered = every_rule_conclusive and everything_read
+
+    display_rows = [c.to_dict() for c in coverages]
+    for rule_id, rows in grouped.items():
+        if rows:
+            continue
+        cap = CAPABILITIES[rule_id]
+        missing = RuleCoverage(
+            rule_id, cap.title, NOT_RUN_MISSING,
+            detail="required check produced no coverage row for this scan",
+        )
+        display_rows.append(missing.to_dict())
+
     return {
-        "rules_total": total,
-        "rules_ran": len(conclusive),
-        "rules_incomplete": total - len(conclusive),
-        "fully_covered": every_rule_conclusive and everything_read,
-        "clean": every_rule_conclusive and everything_read and findings == 0,
+        "rules_total": len(REQUIRED_RULE_IDS),
+        "rules_ran": conclusive,
+        "rules_applicable": applicable,
+        "rules_not_applicable": not_applicable,
+        "rules_incomplete": incomplete,
+        "fully_covered": fully_covered,
+        "clean": fully_covered and findings == 0,
         "unexamined_files": unexamined_count,
-        "rules": [c.to_dict() for c in coverages],
+        "unknown_rules": [c.rule_id for c in unknown_rows],
+        "policy_version": COVERAGE_POLICY_VERSION,
+        "rules": display_rows,
     }
+
+
+def is_coverage_conclusive(coverage: Optional[dict]) -> bool:
+    """Recompute conclusiveness from rows; never trust serialized booleans.
+
+    Used by the verdict gate. A missing/duplicate/unknown row, an old policy version,
+    any non-RAN status, or any unexamined file makes the whole result non-conclusive.
+    """
+    if not isinstance(coverage, dict):
+        return False
+    if coverage.get("policy_version") != COVERAGE_POLICY_VERSION:
+        return False
+    rows = coverage.get("rules")
+    if not isinstance(rows, list):
+        return False
+    ids = [row.get("rule_id") for row in rows if isinstance(row, dict)]
+    if len(ids) != len(rows) or len(ids) != len(set(ids)):
+        return False
+    if set(ids) != REQUIRED_RULE_IDS:
+        return False
+    if coverage.get("unexamined_files", 0) != 0:
+        return False
+    statuses = [row.get("status") for row in rows]
+    if any(status not in (RAN, NOT_APPLICABLE) for status in statuses):
+        return False
+    # A repository with nothing for any check to read is inconclusive, not clean.
+    return RAN in statuses
+
+
+def normalize_stored_analytics(analytics: Optional[dict], coverage: Optional[dict]) -> None:
+    """Downgrade a historical CLEAN claim that the current policy cannot prove.
+
+    Stored results are evidence, not source code: we do not rewrite history. A scan
+    produced under an older policy, or a scan whose own rows contradict its CLEAN
+    flag, is surfaced as UNVERIFIED with a ``legacy_unverified`` marker until rescanned.
+    """
+    if not isinstance(analytics, dict):
+        return
+    claims_clean = analytics.get("verdict") == "CLEAN" or analytics.get("clean") is True
+    if claims_clean and not is_coverage_conclusive(coverage):
+        analytics["verdict"] = "UNVERIFIED"
+        analytics["clean"] = False
+        analytics["legacy_unverified"] = True
