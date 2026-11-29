@@ -157,9 +157,12 @@ BINARY_EXTS = {
     ".db", ".sqlite", ".sqlite3", ".pyc",
 }
 
-# Lockfiles must reach the analyzers: they are the ONLY place a dependency's exact
-# resolved version is written down, and SQG004 needs an exact version to ask OSV
-# whether it is known-vulnerable (see manifests.LOCKFILE_ECOSYSTEM).
+# Lockfiles must reach the analyzers: for most of them, they are the ONLY place a
+# dependency's exact resolved version is written down, and SQG004 needs an exact
+# version to ask OSV whether it is known-vulnerable (see manifests.LOCKFILE_ECOSYSTEM).
+# go.sum is ingested because other rules may read it as text, but it is NOT a version
+# source: it is a checksum ledger for the module graph, and SQG004 reads Go's build
+# list from go.mod instead (see the note in manifests.py).
 #
 # ".lock" used to sit in BINARY_EXTS, which silently dropped yarn.lock, poetry.lock
 # and Cargo.lock from every scan — manifests.py registered parsers for all three and

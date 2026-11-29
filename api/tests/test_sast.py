@@ -148,6 +148,87 @@ async def test_innerhtml_comparison_not_flagged():
 
 
 @pytest.mark.asyncio
+async def test_innerhtml_literal_only_markup_not_flagged():
+    """Scan #37 (obra/superpowers, 2026-11-27): a constant banner built by concatenating
+    string literals was reported as a DOM-XSS sink. A literal cannot carry untrusted
+    input, so there is no taint path to report."""
+    findings = await check_sast(
+        _diff("skills/brainstorming/scripts/helper.js", [
+            "    el.innerHTML = '<div style=\"max-width:480px\">' +",
+            "      '<h2 style=\"margin:0 0 .5rem\">Companion paused</h2>' +",
+            "      '<p style=\"margin:0;opacity:.85\">Stopped.</p></div>';",
+        ]),
+        {},
+    )
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_literal_concat_with_a_variable_still_flagged():
+    # Narrowness control: one non-literal operand makes it dynamic again.
+    findings = await check_sast(_diff("ui.js", ["  el.innerHTML = '<b>' + userInput"]), {})
+    assert len(findings) == 1
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_multiline_literal_then_variable_still_flagged():
+    """Regression (2026-11-30): the regex fallback is the ONLY path a PR scan takes
+    (`worker._run_pr_analysis` builds repo_context without full-file sources), and it
+    treated a trailing `+` as proof the literal continues without reading the next
+    line. So `el.innerHTML = '<div>' +` followed by `userInput;` produced ZERO
+    findings — a real DOM-XSS sink silently absent from the PR check run. The
+    continuation must be read, and one non-literal operand must keep the sink.
+    """
+    findings = await check_sast(
+        _diff("ui.js", ["  el.innerHTML = '<div>' +", "    userInput;"]), {}
+    )
+    assert len(findings) == 1
+    assert findings[0].line_start == 1
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_trailing_operator_without_visible_continuation_is_flagged():
+    """Fail-safe half of the same defect: when the hunk ends mid-expression (the
+    continuation is a context line the Guard cannot see), report the sink. An
+    unnecessary finding on a literal banner is cheaper than a missing DOM-XSS.
+    """
+    findings = await check_sast(_diff("ui.js", ["  el.innerHTML = '<div>' +"]), {})
+    assert len(findings) == 1
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_template_interpolation_still_flagged():
+    findings = await check_sast(_diff("ui.js", ["  el.innerHTML = `<b>${userInput}</b>`"]), {})
+    assert len(findings) == 1
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_ast_path_skips_static_markup_only():
+    # The Tree-sitter path is what the real repo scan used: the literal banner is
+    # skipped there too, while a variable assignment on the same file still reports.
+    src = (
+        "function showBanner(el) {\n"          # 1
+        "  el.innerHTML = '<div>' +\n"         # 2
+        "    '<p>Stopped</p></div>';\n"        # 3
+        "}\n"                                  # 4
+        "function paint(el, text) {\n"         # 5
+        "  el.innerHTML = text;\n"             # 6
+        "}\n"                                  # 7
+    )
+    ctx = {
+        "files": {"ui.js": src},
+        "added_by_file": {"ui.js": [
+            (2, "  el.innerHTML = '<div>' +"),
+            (3, "    '<p>Stopped</p></div>';"),
+            (6, "  el.innerHTML = text;"),
+        ]},
+    }
+    findings = await check_sast("", ctx)
+    assert len(findings) == 1
+    assert findings[0].line_start == 6
+
+
+@pytest.mark.asyncio
 async def test_method_eval_not_flagged():
     # `.eval()` is a method call (e.g. PyTorch model.eval()), NOT the builtin eval sink —
     # the `(?<![.\w])` lookbehind must keep it off these.

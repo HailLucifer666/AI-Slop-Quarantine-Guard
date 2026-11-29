@@ -237,6 +237,68 @@ def _scan_with_ast(
     return findings
 
 
+# RHS tails that make an assignment syntactically incomplete: the expression
+# continues on the next line. Only tokens the classifier would otherwise wave
+# through are listed; an unknown token already fails safe by returning False.
+_RHS_CONTINUES = ("+", "(")
+
+
+def _rhs_is_complete(rhs: str) -> bool:
+    return bool(rhs) and not rhs.rstrip().endswith(_RHS_CONTINUES)
+
+
+def _innerhtml_rhs(
+    added: List[Tuple[int, str]], idx: int, after: int
+) -> Tuple[str, bool]:
+    """The innerHTML right-hand side visible in this hunk, and whether it is whole.
+
+    Returns ``(text, complete)``. A trailing ``+``/``(`` means the expression
+    continues, so join the next lines — but only when they are physically
+    contiguous added lines, because a context line between them is invisible to a
+    diff-only scan. When the hunk ends mid-expression, ``complete`` is False and
+    the caller MUST report the sink (fail safe).
+
+    Why this exists (2026-11-30): the first version of the literal-markup guard
+    treated a trailing ``+`` as proof that only string data followed, without
+    reading the next line. ``el.innerHTML = '<div>' +`` / ``userInput;`` therefore
+    produced zero findings in every PR scan — and the regex path is the ONLY path a
+    PR scan takes, because ``worker._run_pr_analysis`` builds its context without
+    full-file sources. Repo scans use the AST path and were unaffected, which is
+    exactly why the suite stayed green.
+    """
+    line_no, content = added[idx]
+    rhs = content[after:].strip()
+    while not _rhs_is_complete(rhs):
+        if idx + 1 >= len(added) or added[idx + 1][0] != line_no + 1:
+            return rhs, False
+        idx += 1
+        line_no, content = added[idx]
+        rhs = f"{rhs} {content.strip()}"
+    return rhs, True
+
+
+def _rhs_is_static(rhs: str) -> bool:
+    """True when a COMPLETE right-hand side is only string literals and operators.
+
+    Quote-aware tokenisation matters: ``'<b>' + x`` must not read ``x`` as part of a
+    literal. A template literal containing ``${…}`` is dynamic; one without a
+    substitution is data. An empty RHS is not static — a line-local scan cannot see
+    the assigned value.
+    """
+    if not rhs:
+        return False
+    tokens = re.findall(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`|\S+", rhs)
+    for tok in tokens:
+        if tok in ("+", "(", ")", ";"):
+            continue
+        if tok[0] in "'\"":
+            continue
+        if tok.startswith("`") and "${" not in tok:
+            continue
+        return False
+    return True
+
+
 def _scan_with_regex(
     path: str,
     added: List[Tuple[int, str]],
@@ -269,6 +331,10 @@ def _scan_with_regex(
                 continue
             if in_test and label in _TEST_SKIP_LABELS:
                 continue
+            if label == "innerHTML assignment":
+                rhs, complete = _innerhtml_rhs(added, idx, m.end())
+                if complete and _rhs_is_static(rhs):
+                    continue  # literal markup cannot carry untrusted input
             if (
                 inside_string_literal(content, m.start(), lang)
                 or (cstart != -1 and m.start() > cstart)

@@ -27,6 +27,111 @@ async def test_sequential_placeholder_not_flagged():
 
 
 @pytest.mark.asyncio
+async def test_namespaced_cache_key_is_not_a_credential():
+    """Scan #38 (firecrawl, 2026-11-27): a Redis cache-key constant was reported as a
+    hardcoded credential because its identifier ends in _KEY and the value is long.
+
+        const REDIS_TOKEN_KEY = "wikipedia_enterprise:access_token";
+
+    The value is a namespaced identifier (service:object) — the key an access token is
+    cached *under*, not the token. No credential is stored in it.
+    """
+    diff = _diff(
+        "apps/api/src/scraper/scrapeURL/engines/wikipedia/index.ts",
+        ['const REDIS_TOKEN_KEY = "wikipedia_enterprise:access_token";'],
+    )
+    assert await check_secrets(diff, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_colon_bearing_random_token_still_flagged():
+    # Narrowness control: a real random secret that happens to contain a colon must
+    # not be swallowed by the namespaced-identifier guard — its tail is not a word.
+    diff = _diff("app/config.py", ['DB_TOKEN = "svc:9Qm2Lx8Vt4Rz7Kp1Nd6B"'])
+    findings = await check_secrets(diff, {})
+    assert len(findings) == 1
+
+
+# --- namespaced-identifier narrowing (CR-HARDENING Phase 1, 2026-11-29) ------
+# The old _NAMESPACED_ID suppression fired on lowercase-colon SHAPE alone and
+# hid real colon-separated credentials. Suppression now requires location
+# evidence: letters-only segments, or a reference assignment name.
+
+@pytest.mark.asyncio
+async def test_colon_separated_credential_with_generic_name_surfaces():
+    """The probe-2 regression: a digit-bearing, high-entropy colon credential
+    under a generic credential name must surface — the pre-fix code suppressed
+    it because it was lowercase-with-colons (only _NAMESPACED_ID matched)."""
+    diff = _diff("app/auth.py", ['db_password = "primary:ks93hw2mfb30xqz5va8lk4"'])
+    findings = await check_secrets(diff, {})
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.HIGH
+    # And the surfaced finding is redacted like every other generic-tier one.
+    assert "ks93hw2mfb30xqz5va8lk4" not in findings[0].message
+
+
+@pytest.mark.asyncio
+async def test_credential_head_key_names_are_not_references():
+    """SECRET_KEY / api_key-style names hold real credentials; the _key suffix
+    must not turn them into reference names."""
+    for line in (
+        'SECRET_KEY = "app:ks93hw2mfb30xqz5va8lk4"',
+        'api_key = "mailgun:ks93hw2mfb30xqz5va8lk4"',
+    ):
+        diff = _diff("app/config.py", [line])
+        assert len(await check_secrets(diff, {})) == 1, line
+
+
+@pytest.mark.asyncio
+async def test_reference_name_with_random_index_stays_suppressed():
+    """A cache key legitimately holds random-looking material — under an explicit
+    reference name it stays an index, not a credential. The name must carry a
+    credential word (token_cache_key), because only credential-named assignments
+    reach the value checks at all."""
+    diff = _diff("app/cache.py", ['token_cache_key = "user:session9f8k2m4v8b1c6d3"'])
+    assert await check_secrets(diff, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_letters_only_config_path_stays_suppressed():
+    """A letters-only identifier path (no digits, no credential-head name) is a
+    config path, not a credential — the scan #38 shape under a generic name.
+    The name avoids both the nonsecret-suffix list (_path etc.) and the
+    credential-head list so the value-level letters-only rule is what holds."""
+    diff = _diff("app/config.py", ['auth_token = "app:credentials:github"'])
+    assert await check_secrets(diff, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_letters_only_random_credential_under_generic_name_is_a_known_residual():
+    """Pins the deliberate residual of the 2026-11-29 narrowing so it cannot drift
+    silently: a lowercase-only colon-separated value whose assignment carries no
+    credential-head word is treated as a storage location EVEN WHEN its tail is
+    random. Entropy cannot separate the two: the config path this rule must keep
+    suppressing measures 3.70 bits/char, this credential 3.90.
+
+    The second assertion is the attribution guard — the same name with a digit in
+    the tail DOES surface, proving the silence above is the letters-only rule and
+    not an assignment the scanner never matched. Changing this test means changing
+    that decision.
+    """
+    suppressed = _diff("app/auth.py", ['api_token = "svc:ahfuqiwuerjhasdkfjhqwe"'])
+    assert await check_secrets(suppressed, {}) == []
+
+    surfaced = _diff("app/auth.py", ['api_token = "svc:ahfuqiwuerjhasdkfjhqwe9"'])
+    assert len(await check_secrets(surfaced, {})) == 1
+
+
+@pytest.mark.asyncio
+async def test_lowercase_colon_passphrase_surfaces():
+    """Keeper: a lowercase passphrase after a colon-shaped prefix is credential
+    material, not a location name — it must not hide behind the identifier path."""
+    diff = _diff("app/auth.py", ['password = "vault:correct-horse-battery-staple"'])
+    findings = await check_secrets(diff, {})
+    assert len(findings) == 1
+
+
+@pytest.mark.asyncio
 async def test_env_local_secret_not_blocked():
     # A token in a local, gitignored .env.local is not a committed leak.
     diff = _diff("my-agent/.env.local", ['VERCEL_OIDC_TOKEN = "eyJhbGciOiJIUzI1NiscompactJWTvalue"'])
