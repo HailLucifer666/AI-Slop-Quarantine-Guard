@@ -51,6 +51,7 @@ from .base import (
     Evidence,
     Finding,
     Remediation,
+    report_coverage_issue,
 )
 from .paths import in_test_path
 
@@ -536,8 +537,9 @@ async def check_vulnerabilities(
     Every pin found on an added line is collected, deduped to a unique set, and
     resolved in ONE batched OSV call (``query_batch``) — so a 1000-package lockfile
     costs one request, not a thousand serial ones. A finding is emitted per location
-    whose pin has advisories. Fail-safe throughout: an unresolved pin (``None``) is
-    skipped silently, never a finding, never a block.
+    whose pin has advisories. An unresolved pin is never a finding, but it is no
+    longer silent: provider outage, fetch/parse failure and cap truncation are
+    recorded as coverage issues so the verdict becomes UNVERIFIED rather than CLEAN.
     """
     fetch_file = fetch_file or _default_fetch
     repo = repo_context.get("repo")
@@ -571,22 +573,47 @@ async def check_vulnerabilities(
                 continue
             content = await fetch_file(repo, path, head_sha, token)
             if content is None:
-                continue  # unfetchable manifest → silent (protects zero-FP)
+                report_coverage_issue(
+                    repo_context, "manifest_fetch_failed",
+                    f"could not fetch {path} at the analyzed revision", (path,),
+                )
+                continue
 
             pins: list[tuple[str, str, str]]
             if is_lock:
                 # Lockfile: the fully resolved tree, all pinned exactly.
                 assert lock_eco is not None
-                pins = [(lock_eco, n, v) for n, v in extract_pinned_lockfile(path, content).pins]
+                outcome = extract_pinned_lockfile(path, content)
+                if outcome.parse_error:
+                    report_coverage_issue(
+                        repo_context, "manifest_parse_failed",
+                        outcome.parse_error, (path,),
+                    )
+                    continue
+                pins = [(lock_eco, n, v) for n, v in outcome.pins]
                 locate = lambda n, v, a: _find_lock_line(n, v, a, path)  # noqa: E731 — format needs the filename
             elif is_versioned:
                 # go.mod / pom.xml / build.gradle / *.csproj — literal versions only;
                 # whatever the parser could not resolve is simply absent here.
                 assert versioned_eco is not None
-                pins = [(versioned_eco, n, v) for n, v in parse_pins(path, content).pins]
+                outcome = parse_pins(path, content)
+                if outcome.parse_error:
+                    report_coverage_issue(
+                        repo_context, "manifest_parse_failed",
+                        outcome.parse_error, (path,),
+                    )
+                    continue
+                pins = [(versioned_eco, n, v) for n, v in outcome.pins]
                 locate = _find_versioned_line
             else:
-                pins = _pinned_deps(path, content)
+                try:
+                    pins = _pinned_deps(path, content)
+                except (ValueError, AttributeError, TypeError) as exc:
+                    report_coverage_issue(
+                        repo_context, "manifest_parse_failed",
+                        f"cannot parse {path}: {exc}", (path,),
+                    )
+                    continue
                 locate = _find_line
 
             for dep_eco, name, version in pins:
@@ -603,10 +630,27 @@ async def check_vulnerabilities(
                 "SQG004: %d unique deps exceed cap %d — scanning first %d, %d skipped",
                 len(keys), _MAX_PINS, _MAX_PINS, len(keys) - _MAX_PINS,
             )
+            report_coverage_issue(
+                repo_context, "dependency_cap_truncated",
+                f"{len(keys) - _MAX_PINS} unique dependency pin(s) exceeded the "
+                f"{_MAX_PINS}-pin analysis cap and were not checked",
+                tuple(f"{e}:{n}@{v}" for e, n, v in keys[_MAX_PINS:][:10]),
+            )
             keys = keys[:_MAX_PINS]
         results = await query_batch(keys, client) if keys else {}
 
     queried = set(keys)
+    unknown_pins = sorted(
+        pin for pin in {p for _path, _line, p in occurrences}
+        if pin in queried and results.get(pin) is None
+    )
+    if unknown_pins:
+        report_coverage_issue(
+            repo_context, "osv_unavailable",
+            f"OSV could not answer for {len(unknown_pins)} dependency pin(s); "
+            "their vulnerability state is unknown",
+            tuple(f"{e}:{n}@{v}" for e, n, v in unknown_pins[:10]),
+        )
     # Deduplicate by (ecosystem, name, version) across multiple manifests/lockfiles in the
     # same scan: keep the first occurrence and append ` (also in N other manifest/lockfile(s))`
     # so duplicate lockfile copies never inflate counts while preserving full transparency.

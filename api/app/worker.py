@@ -25,7 +25,7 @@ from app.analyzers.licenses import check_licenses
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
-from app.analyzers.base import finalize
+from app.analyzers.base import CoverageIssue, finalize
 from app.checks import (
     apply_block_eligibility,
     build_annotations,
@@ -42,6 +42,7 @@ from app.coverage import (
     NOT_RUN_UNSUPPORTED,
     TIMED_OUT,
     RuleCoverage,
+    note_analyzer_issues,
     note_missing_engines,
     plan_rule,
     summarize,
@@ -214,16 +215,16 @@ async def _run_pr_analysis(
         "mode": "pr",
     }
     disabled = settings.disabled_analyzer_ids
-    # (rule id, thunk) — the kill-switch drops any disabled analyzer.
+    # (rule id, context-taking thunk) — the kill-switch drops any disabled analyzer.
     runners = [
-        ("SQG001", lambda: check_dependencies(diff_text, repo_context)),
-        ("SQG003", lambda: check_placeholders(diff_text, repo_context)),
-        ("SQG002", lambda: check_secrets(diff_text, repo_context)),
-        ("SQG004", lambda: check_vulnerabilities(diff_text, repo_context, query_batch=cached_osv_batch)),
-        ("SQG006", lambda: check_sast(diff_text, repo_context)),
-        ("SQG005", lambda: check_licenses(diff_text, repo_context, fetch_license=cached_license)),
-        ("SQG007", lambda: check_typosquat(diff_text, repo_context)),
-        ("SQG009", lambda: check_simplify(diff_text, repo_context)),
+        ("SQG001", lambda ctx: check_dependencies(diff_text, ctx)),
+        ("SQG003", lambda ctx: check_placeholders(diff_text, ctx)),
+        ("SQG002", lambda ctx: check_secrets(diff_text, ctx)),
+        ("SQG004", lambda ctx: check_vulnerabilities(diff_text, ctx, query_batch=cached_osv_batch)),
+        ("SQG006", lambda ctx: check_sast(diff_text, ctx)),
+        ("SQG005", lambda ctx: check_licenses(diff_text, ctx, fetch_license=cached_license)),
+        ("SQG007", lambda ctx: check_typosquat(diff_text, ctx)),
+        ("SQG009", lambda ctx: check_simplify(diff_text, ctx)),
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.
@@ -244,9 +245,11 @@ async def _run_pr_analysis(
             coverages.append(coverage)
             continue
 
+        issues: list[CoverageIssue] = []
+        scoped_context = {**repo_context, "coverage_issues": issues}
         try:
             # Same off-loop dispatch as the whole-repo scan — see scan._run_analyzer.
-            produced = await _run_analyzer(rule_id, run, ANALYZER_BUDGET)
+            produced = await _run_analyzer(rule_id, lambda: run(scoped_context), ANALYZER_BUDGET)
             findings += produced
         except asyncio.TimeoutError:
             # One slow analyzer must never hang the PR check — but the check run must
@@ -259,6 +262,7 @@ async def _run_pr_analysis(
             coverage.status = ERRORED
             coverage.detail = f"failed with an internal error: {exc}"[:300]
             logger.exception("analyzer %s failed for %s#%s", rule_id, repo, pr_number)
+        note_analyzer_issues(coverage, issues)
         coverages.append(coverage)
 
     # Canonicalize block-eligibility + collapse duplicate (file,line,rule) findings.

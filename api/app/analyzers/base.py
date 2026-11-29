@@ -9,7 +9,7 @@ the way out so no rule can forget to.
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from enum import Enum
 
 # Revision of the built-in rule set. Bump on any change to detection logic so findings
@@ -24,6 +24,32 @@ class Confidence(str, Enum):
     CERTAIN = "CERTAIN"
     HIGH = "HIGH"
     MEDIUM = "MEDIUM"
+
+
+@dataclass(frozen=True)
+class CoverageIssue:
+    """A precise reason an analyzer could not answer part of its domain.
+
+    This is NOT a finding: an outage must not look like a vulnerability or a license.
+    The runner turns it into PARTIAL coverage, so zero findings plus an unresolved
+    provider becomes UNVERIFIED rather than CLEAN.
+    """
+
+    code: str
+    detail: str
+    affected: Tuple[str, ...] = ()
+
+
+def report_coverage_issue(
+    repo_context: Dict[str, Any],
+    code: str,
+    detail: str,
+    affected: Tuple[str, ...] = (),
+) -> None:
+    """Record an analyzer coverage issue in the runner-owned sink, when present."""
+    sink = repo_context.get("coverage_issues")
+    if isinstance(sink, list):
+        sink.append(CoverageIssue(code=code, detail=detail, affected=affected))
 
 
 @dataclass

@@ -20,8 +20,9 @@ Nothing here decides anything. It records what happened so the report can be hon
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
+from app.analyzers.base import CoverageIssue
 from app.manifests import (
     LOCKFILE_ECOSYSTEM,
     MANIFEST_ECOSYSTEM,
@@ -303,6 +304,25 @@ class RuleCoverage:
             "not_covered": list(self.not_covered),
             "detail": self.detail,
         }
+
+
+def note_analyzer_issues(coverage: RuleCoverage, issues: Iterable[CoverageIssue]) -> None:
+    """Make any analyzer-reported uncertainty sticky on the rule's coverage row.
+
+    Issues are not findings: they never create FLAGGED or BLOCKED. They downgrade a
+    would-be conclusive row to PARTIAL, so an outage or truncation can only move the
+    verdict toward UNVERIFIED. Timed-out/errored states remain stronger and unchanged.
+    """
+    issue_list = list(issues)
+    if not issue_list:
+        return
+    if coverage.status in (RAN, PARTIAL):
+        coverage.status = PARTIAL
+    details = [f"{issue.code}: {issue.detail}" for issue in issue_list]
+    note = "; ".join(details)
+    coverage.detail = f"{coverage.detail}; {note}" if coverage.detail else note
+    for issue in issue_list:
+        coverage.not_covered.extend(issue.affected)
 
 
 def _describe_languages(census: Census, languages: frozenset) -> List[str]:

@@ -36,7 +36,7 @@ from app.manifests import extract_dependency_names, lockfile_ecosystem, manifest
 from app.pinned import composer_lock_licenses
 from app.registries import normalize_pypi
 
-from .base import Confidence, Evidence, Finding
+from .base import Confidence, Evidence, Finding, report_coverage_issue
 
 RULE_ID = "SQG005"
 
@@ -179,6 +179,10 @@ async def check_licenses(
             if lockfile_ecosystem(path) in _DECLARED_LICENSE_LOCKFILES:
                 content = await fetch_file(repo, path, head_sha, token)
                 if content is None:
+                    report_coverage_issue(
+                        repo_context, "manifest_fetch_failed",
+                        f"could not fetch {path} at the analyzed revision", (path,),
+                    )
                     continue
                 for name, label in composer_lock_licenses(content):
                     lock_line = _name_present(name, added)
@@ -196,9 +200,21 @@ async def check_licenses(
                 continue
             content = await fetch_file(repo, path, head_sha, token)
             if content is None:
-                continue  # unfetchable manifest → silent (protects zero-FP)
+                report_coverage_issue(
+                    repo_context, "manifest_fetch_failed",
+                    f"could not fetch {path} at the analyzed revision", (path,),
+                )
+                continue
+            try:
+                names = extract_dependency_names(path, content)
+            except (ValueError, AttributeError, TypeError) as exc:
+                report_coverage_issue(
+                    repo_context, "manifest_parse_failed",
+                    f"cannot parse {path}: {exc}", (path,),
+                )
+                continue
             to_check: list[tuple[str, int]] = []
-            for name in extract_dependency_names(path, content):
+            for name in names:
                 manifest_line = _name_present(name, added)
                 if manifest_line is None:
                     continue  # not introduced by this PR
@@ -211,9 +227,17 @@ async def check_licenses(
                     return await fetch_license(ecosystem, pkg_name, client)
 
             labels = await asyncio.gather(*(_fetch_one(n) for n, _ in to_check))
+            unresolved = [(name, line) for (name, line), label in zip(to_check, labels) if not label]
+            if unresolved:
+                report_coverage_issue(
+                    repo_context, "license_metadata_unavailable",
+                    f"{len(unresolved)} dependency licenses could not be established "
+                    "(registry unreachable or no metadata); their license risk is unknown",
+                    tuple(name for name, _line in unresolved[:10]),
+                )
             for (name, manifest_line), label in zip(to_check, labels):
                 if not label:
-                    continue  # unreachable or no license → silent
+                    continue  # reported above as unknown coverage, never a clean answer
                 m = _COPYLEFT.search(label)
                 if m:
                     findings.append(_finding(name, label, m.group(0), path, manifest_line))
