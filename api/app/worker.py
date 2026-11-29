@@ -26,6 +26,7 @@ from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
 from app.analyzers.base import CoverageIssue, finalize
+from app.redaction import configure_redacting_logging, sanitize_url_origin
 from app.checks import (
     apply_block_eligibility,
     build_annotations,
@@ -495,7 +496,7 @@ async def _refresh_redis_state(was_down: bool) -> bool:
     queue — the worker should say so instead of waiting for the first job.
     """
     if was_down and await ping_redis():
-        logger.info("Redis connection restored at %s — resuming consumption", settings.redis_url)
+        logger.info("Redis connection restored at %s — resuming consumption", sanitize_url_origin(settings.redis_url))
         return False
     return was_down
 
@@ -521,11 +522,11 @@ async def run_worker() -> None:
     logger.info("worker started, consuming %s + %s", WEBHOOK_QUEUE_KEY, SCAN_QUEUE_KEY)
 
     if await ping_redis():
-        logger.info("Redis reachable at %s", settings.redis_url)
+        logger.info("Redis reachable at %s", sanitize_url_origin(settings.redis_url))
     else:
         logger.warning(
             "Redis NOT reachable at %s — retrying in background; scans will queue once it's up",
-            settings.redis_url,
+            sanitize_url_origin(settings.redis_url),
         )
 
     consecutive_failures = 0
@@ -550,7 +551,7 @@ async def run_worker() -> None:
                 # Log once per outage, not once per retry.
                 logger.warning(
                     "Redis unreachable at %s (attempt %d) — backing off; will keep retrying",
-                    settings.redis_url, consecutive_failures,
+                    sanitize_url_origin(settings.redis_url), consecutive_failures,
                 )
                 was_down = True
             await asyncio.sleep(_backoff_seconds(consecutive_failures - 1))
@@ -572,7 +573,7 @@ async def run_worker() -> None:
             continue
 
         if was_down:
-            logger.info("Redis connection restored at %s — resuming consumption", settings.redis_url)
+            logger.info("Redis connection restored at %s — resuming consumption", sanitize_url_origin(settings.redis_url))
             was_down = False
         consecutive_failures = 0
 
@@ -624,10 +625,7 @@ async def run_worker() -> None:
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+    configure_redacting_logging()
     asyncio.run(run_worker())
 
 

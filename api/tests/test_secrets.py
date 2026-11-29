@@ -219,11 +219,26 @@ async def test_unquoted_assignment_outside_dotenv_not_flagged():
 
 
 @pytest.mark.asyncio
-async def test_unquoted_dotenv_local_secret_still_silent():
-    # .env.local is gitignored/local — the generic tier intentionally stays silent
-    # there entirely (pre-existing behavior); the unquoted fix must not change that.
+async def test_unquoted_dotenv_local_secret_now_surfaces_as_advisory():
+    # CR-HARDENING 16: .env.local is a repository-controlled path, not proof the
+    # credential is harmless. It stays advisory (never block), but it is surfaced.
     findings = await check_secrets(_diff(".env.local", ["DATABASE_PASSWORD=SuperSecretPass123"]), {})
-    assert findings == []
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.HIGH
+    assert findings[0].block_eligible is False
+
+
+@pytest.mark.asyncio
+async def test_generic_high_entropy_secret_in_test_or_compose_path_surfaces():
+    # Path is attacker-controlled; a strong credential-shaped value must not vanish
+    # solely because it sits under tests/ or docker-compose.
+    for path in ("docker-compose.yml", "tests/brainstorm-server/auth.test.js"):
+        findings = await check_secrets(
+            _diff(path, ['DB_PASSWORD = "Pr0dUct10nSecret9f3k"']), {}
+        )
+        assert len(findings) == 1, path
+        assert findings[0].confidence is Confidence.HIGH
+        assert findings[0].block_eligible is False
 
 
 @pytest.mark.asyncio

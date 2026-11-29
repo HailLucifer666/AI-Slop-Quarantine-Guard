@@ -2,7 +2,8 @@
 
 Pins every real-world FP family from Scans #30-#33 + keeper tests proving zero recall loss:
   - SQG002: __Host-/__Secure- cookies, $(...) shell substitutions, -- CLI flags,
-    Markdown doc files (SKILL.md), Rust inline #[cfg(test)] blocks, minified lines.
+    Markdown doc files (SKILL.md), minified lines. Rust #[cfg(test)] credentials are
+    no longer discarded: they surface HIGH/advisory (CR-HARDENING 16).
   - SQG003: URL hostnames containing `xxx` (`https://xxx.cdp0.browser-use.com`),
     minified bundled JS lines (`installHook.js`).
   - SQG004: fixture-path skip (`tests-ts/fixtures/`), cross-lockfile deduplication
@@ -27,20 +28,13 @@ def _diff(path: str, lines: list[str]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_scan31_sqg002_cookie_shell_flag_markdown_and_rust_test_silent():
+async def test_scan31_sqg002_cookie_shell_flag_and_markdown_silent():
     cases = [
         ("packages/dashboard/src/lib/dashboard-routes.ts", ['export const ACCESS_TOKEN_COOKIE = "__Host-agent-browser-token";']),
         ("packages/dashboard/src/lib/auth.ts", ['const SESSION_TOKEN = "__Secure-session-id-v1";']),
         ("scripts/proxy.sh", ['PROXY_TOKEN="$(head -c 24 /dev/urandom | base64)"']),
         ("cli/flags.ts", ['const AUTH_TOKEN_FLAG = "--print-proxy-auth-token";']),
         ("skill-data/vercel/SKILL.md", ['TOKEN="$(vc env pull --token)"']),
-        ("cli/src/commands.rs", [
-            "pub fn run() {}",
-            "#[cfg(test)]",
-            "mod tests {",
-            '    let name_secret = "LEAK_TEST_9a8b7c6d5e4f3g2h";',
-            "}",
-        ]),
     ]
     for path, lines in cases:
         findings = await check_secrets(_diff(path, lines), {})
@@ -48,8 +42,25 @@ async def test_scan31_sqg002_cookie_shell_flag_markdown_and_rust_test_silent():
 
 
 @pytest.mark.asyncio
+async def test_sqg002_rust_test_section_secret_is_visible_advisory():
+    lines = [
+        "pub fn run() {}",
+        "#[cfg(test)]",
+        "mod tests {",
+        '    let name_secret = "LEAK_TEST_9a8b7c6d5e4f3g2h";',
+        "}",
+    ]
+    findings = await check_secrets(_diff("cli/src/commands.rs", lines), {})
+    assert len(findings) == 1
+    assert findings[0].line_start == 4
+    assert findings[0].confidence is Confidence.HIGH
+    assert findings[0].block_eligible is False
+
+
+@pytest.mark.asyncio
 async def test_sqg002_rust_prod_secret_above_cfg_test_still_flagged():
-    """KEEPER: a real hardcoded secret ABOVE #[cfg(test)] in a .rs file MUST still fire."""
+    """KEEPER: a real hardcoded secret ABOVE #[cfg(test)] in a .rs file MUST still fire,
+    and the test-section credential is now visible as well rather than silently hidden."""
     lines = [
         'let api_secret = "k7Qz9wp2mX4vB8nL1aF6";',
         "#[cfg(test)]",
@@ -58,9 +69,9 @@ async def test_sqg002_rust_prod_secret_above_cfg_test_still_flagged():
         "}",
     ]
     findings = await check_secrets(_diff("cli/src/commands.rs", lines), {})
-    assert len(findings) == 1
-    assert findings[0].line_start == 1
-    assert findings[0].confidence is Confidence.HIGH
+    assert len(findings) == 2
+    assert {f.line_start for f in findings} == {1, 4}
+    assert all(f.confidence is Confidence.HIGH and f.block_eligible is False for f in findings)
 
 
 def test_paths_classifies_harness_as_test_path():

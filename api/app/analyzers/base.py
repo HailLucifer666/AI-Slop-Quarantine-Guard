@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from enum import Enum
 
+from app.redaction import redact_finding
+
 # Revision of the built-in rule set. Bump on any change to detection logic so findings
 # recorded by different revisions stay distinguishable in a stored scan.
 # 1.1 — 2026-11-12: SQG002 key-material requirement + label-echo skip; SQG003 TODO marker forms.
@@ -175,11 +177,16 @@ def finalize(findings: List["Finding"]) -> List["Finding"]:
 
     Analyzers stay focused on detection; anything mechanically derivable is computed in
     one place so no rule can forget it and no two rules can disagree on how.
+
+    Redaction happens FIRST: every human/source string is sanitized before either the
+    fingerprint or evidence hash is computed, so a raw credential is never hashed or
+    carried into a downstream sink. See app.redaction (CR-HARDENING finding 7).
     """
     for finding in findings:
-        if not finding.fingerprint:
-            finding.fingerprint = compute_fingerprint(finding)
-        if not finding.evidence_hash:
-            snippet = (finding.evidence.snippet or "").encode("utf-8", errors="replace")
-            finding.evidence_hash = hashlib.sha256(snippet).hexdigest()[:16]
+        redact_finding(finding)
+        # Always recompute after redaction: a fingerprint/hash minted from raw source
+        # must never become a persisted derivative of the credential.
+        finding.fingerprint = compute_fingerprint(finding)
+        snippet = (finding.evidence.snippet or "").encode("utf-8", errors="replace")
+        finding.evidence_hash = hashlib.sha256(snippet).hexdigest()[:16]
     return findings

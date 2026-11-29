@@ -25,6 +25,11 @@ import re
 from typing import List
 
 from app.diff import parse_diff
+from app.redaction import (
+    CERTAIN_SECRET_PATTERNS as _CERTAIN_PATTERNS,
+    CREDENTIAL_WORD_SRC as _CRED_WORD_SRC,
+    mask_secret as _redact,
+)
 
 from .base import Confidence, Evidence, Finding
 from .paths import in_test_path
@@ -53,17 +58,6 @@ _ALLOWLIST = (
     "{{",
 )
 
-# CERTAIN tier: (label, pattern). Distinctive prefixes / structures only.
-_CERTAIN_PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("AWS access key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36}\b")),
-    ("GitHub fine-grained token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-    ("Stripe live secret key", re.compile(r"\bsk_live_[A-Za-z0-9]{24,}\b")),
-    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
-    ("private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
-]
-
 # A substantial base64 line — the body of a real PEM key. Illustrative/bare headers
 # (a detection-pattern example in a doc, a header with no key material) have none.
 _PEM_BODY = re.compile(r"^[A-Za-z0-9+/]{32,}={0,2}$")
@@ -91,9 +85,8 @@ _EXAMPLE_PATH = re.compile(
     re.IGNORECASE,
 )
 
-# One canonical credential-word family — derived by both the assignment regexes and
-# the label-echo check so they can never drift (audit QW5, 2026-11-12).
-_CRED_WORD_SRC = r"secret|token|pass(?:word|wd|phrase)|pwd|api[_-]?key|access[_-]?key"
+# One canonical credential-word family — imported from app.redaction so the
+# detector, the redactor and the label-echo check can never drift.
 _CRED_WORD = re.compile(_CRED_WORD_SRC, re.IGNORECASE)
 
 # HIGH tier: a credential-named identifier assigned a quoted literal >= 8 chars.
@@ -347,13 +340,6 @@ def _window(content: str, start: int, end: int) -> str:
     return content[max(0, start - _MATCH_WINDOW):end + _MATCH_WINDOW]
 
 
-def _redact(secret: str) -> str:
-    """Mask a secret for safe display: keep a short head, hide the rest."""
-    if len(secret) <= 8:
-        return secret[:2] + "..."
-    return f"{secret[:4]}...{secret[-2:]}"
-
-
 def _certain(label: str, match: str, path: str, line: int) -> Finding:
     return Finding(
         category="secret",
@@ -563,14 +549,11 @@ async def check_secrets(diff: str, repo_context: dict) -> List[Finding]:
             if a is None:
                 a = _ASSIGNMENT_UNQUOTED.search(content) if _DOTENV_PATH.search(path) else None
             if a:
-                # Generic credential-named assignments are FP-prone. Skip them in
-                # test/example/doc/compose paths (fixtures, not leaks), values that
-                # provably aren't secrets (URLs, env refs, markers, enums, masks), or
-                # an allowlist marker near THIS assignment (not just anywhere on the line).
+                # Generic credential-named assignments remain HIGH/advisory on every
+                # path. Test/example/compose/.env.local are attacker-influenceable
+                # locations, not proof that a value is harmless (CR-HARDENING 16).
                 if (
-                    line_in_test
-                    or in_example
-                    or _is_nonsecret_name(a.group("name"))
+                    _is_nonsecret_name(a.group("name"))
                     or _looks_nonsecret_value(a.group("value"), a.group("name"))
                 ):
                     continue

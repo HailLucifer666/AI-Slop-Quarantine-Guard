@@ -122,6 +122,26 @@ async def test_nosec_suppressed():
 
 
 @pytest.mark.asyncio
+async def test_typechecker_and_linter_pragmas_do_not_suppress_security_findings():
+    # CR-HARDENING 16: these are type/lint directives, not security waivers.
+    for suffix in ("# noqa", "# type: ignore"):
+        findings = await check_sast(_diff("app.py", [f"    eval(x)  {suffix}"]), {})
+        assert len(findings) == 1, suffix
+        assert "eval" in findings[0].message
+
+
+@pytest.mark.asyncio
+async def test_dangerous_call_in_test_path_is_downgraded_not_discarded():
+    # A test-named path is attacker-controlled; the call is surfaced at MEDIUM with
+    # an explicit reason instead of silently disappearing.
+    findings = await check_sast(_diff("tests/test_eval.py", ["    eval(user_input)"]), {})
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.MEDIUM
+    assert "test/fixture path" in findings[0].message
+    assert findings[0].block_eligible is False
+
+
+@pytest.mark.asyncio
 async def test_python_pattern_not_applied_to_markdown():
     findings = await check_sast(_diff("README.md", ["Call eval(x) to run it."]), {})
     assert findings == []

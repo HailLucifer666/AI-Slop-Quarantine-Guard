@@ -31,7 +31,7 @@ from .textctx import comment_start, inside_block_comment, inside_string_literal,
 RULE_ID = "SQG006"
 
 _DOC_EXTENSIONS = (".md", ".markdown", ".rst", ".txt")
-_ALLOWLIST = ("# nosec", "// nosec", "# noqa", "# type: ignore")
+_ALLOWLIST = ("# nosec", "// nosec")
 
 _PY_EXT = (".py",)
 _JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
@@ -53,9 +53,10 @@ _CWE_BY_LABEL = {
     "document.write()": ["CWE-79"],
 }
 
-# Labels skipped inside test/fixture/eval paths (intentional dynamic eval tests,
-# test-harness shell helpers, hash fixtures).
-_TEST_SKIP_LABELS = frozenset({
+# Labels downgraded (never discarded) inside test/fixture/eval paths: intentional
+# dynamic eval tests, test-harness shell helpers, hash fixtures. A test path is an
+# attacker-influenceable name, not proof the call is harmless (CR-HARDENING 16).
+_TEST_DOWNGRADE_LABELS = frozenset({
     "use of eval()",
     "use of exec()",
     "child_process exec()",
@@ -138,8 +139,15 @@ def _safeloader_follows(added: list[tuple[int, str]], idx: int) -> bool:
 
 
 def _make_finding(
-    label: str, confidence: Confidence, path: str, line: int, content: str, tool: str
+    label: str,
+    confidence: Confidence,
+    path: str,
+    line: int,
+    content: str,
+    tool: str,
+    note: str = "",
 ) -> Finding:
+    suffix = f" — {note}" if note else ""
     return Finding(
         category="sast",
         confidence=confidence,
@@ -147,7 +155,7 @@ def _make_finding(
         file_path=path,
         line_start=line,
         line_end=line,
-        message=f"{label} at line {line}: '{content.strip()[:80]}'",
+        message=f"{label} at line {line}: '{content.strip()[:80]}'{suffix}",
         evidence=Evidence(snippet=content.strip()),
         tool=tool,
         rule_id=RULE_ID,
@@ -217,9 +225,16 @@ def _scan_with_ast(
 
         if label is None:
             continue
-        if in_test and label in _TEST_SKIP_LABELS:
-            continue
-        findings.append(_make_finding(label, confidence, path, line, content, tool="ast"))
+        test_downgraded = in_test and label in _TEST_DOWNGRADE_LABELS
+        findings.append(_make_finding(
+            label,
+            Confidence.MEDIUM if test_downgraded else confidence,
+            path,
+            line,
+            content,
+            tool="ast",
+            note="test/fixture path — advisory, not discarded" if test_downgraded else "",
+        ))
         emitted_lines.add(line)
 
     # 2. DOM-XSS sinks (JSX dangerouslySetInnerHTML, .innerHTML = ...).
@@ -329,8 +344,7 @@ def _scan_with_regex(
                 continue
             if label in ("use of eval()", "use of exec()") and _METHOD_DEF_PREFIX.match(content):
                 continue
-            if in_test and label in _TEST_SKIP_LABELS:
-                continue
+            test_downgraded = in_test and label in _TEST_DOWNGRADE_LABELS
             if label == "innerHTML assignment":
                 rhs, complete = _innerhtml_rhs(added, idx, m.end())
                 if complete and _rhs_is_static(rhs):
@@ -353,13 +367,24 @@ def _scan_with_regex(
                     search_from = wm.end()
                     if _flag_suppresses(content, wm, cstart, lang):
                         continue
-                    findings.append(_make_finding(label, confidence, path, line, content, tool="regex"))
+                    findings.append(_make_finding(
+                        label,
+                        Confidence.MEDIUM if test_downgraded else confidence,
+                        path, line, content, tool="regex",
+                        note="test/fixture path — advisory, not discarded"
+                        if test_downgraded else "",
+                    ))
                     emitted = True
                     break
                 if emitted:
                     matched_line = True
                 continue
-            findings.append(_make_finding(label, confidence, path, line, content, tool="regex"))
+            findings.append(_make_finding(
+                label,
+                Confidence.MEDIUM if test_downgraded else confidence,
+                path, line, content, tool="regex",
+                note="test/fixture path — advisory, not discarded" if test_downgraded else "",
+            ))
             matched_line = True
             break
 
@@ -378,14 +403,18 @@ def _scan_with_regex(
             or inside_block_comment(content, bare.start(), lang)
         ):
             continue
+        bare_label = "child_process exec() (destructured import)"
+        bare_downgraded = in_test and bare_label in _TEST_DOWNGRADE_LABELS
         findings.append(
             _make_finding(
-                "child_process exec() (destructured import)",
-                Confidence.HIGH,
+                bare_label,
+                Confidence.MEDIUM if bare_downgraded else Confidence.HIGH,
                 path,
                 line,
                 content,
                 tool="regex",
+                note="test/fixture path — advisory, not discarded"
+                if bare_downgraded else "",
             )
         )
     return findings
