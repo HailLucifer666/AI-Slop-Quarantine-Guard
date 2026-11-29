@@ -171,6 +171,32 @@ async def test_innerhtml_literal_concat_with_a_variable_still_flagged():
 
 
 @pytest.mark.asyncio
+async def test_innerhtml_multiline_literal_then_variable_still_flagged():
+    """Regression (2026-11-30): the regex fallback is the ONLY path a PR scan takes
+    (`worker._run_pr_analysis` builds repo_context without full-file sources), and it
+    treated a trailing `+` as proof the literal continues without reading the next
+    line. So `el.innerHTML = '<div>' +` followed by `userInput;` produced ZERO
+    findings — a real DOM-XSS sink silently absent from the PR check run. The
+    continuation must be read, and one non-literal operand must keep the sink.
+    """
+    findings = await check_sast(
+        _diff("ui.js", ["  el.innerHTML = '<div>' +", "    userInput;"]), {}
+    )
+    assert len(findings) == 1
+    assert findings[0].line_start == 1
+
+
+@pytest.mark.asyncio
+async def test_innerhtml_trailing_operator_without_visible_continuation_is_flagged():
+    """Fail-safe half of the same defect: when the hunk ends mid-expression (the
+    continuation is a context line the Guard cannot see), report the sink. An
+    unnecessary finding on a literal banner is cheaper than a missing DOM-XSS.
+    """
+    findings = await check_sast(_diff("ui.js", ["  el.innerHTML = '<div>' +"]), {})
+    assert len(findings) == 1
+
+
+@pytest.mark.asyncio
 async def test_innerhtml_template_interpolation_still_flagged():
     findings = await check_sast(_diff("ui.js", ["  el.innerHTML = `<b>${userInput}</b>`"]), {})
     assert len(findings) == 1
