@@ -18,6 +18,7 @@ from app.config import settings
 from app.db.session import init_db
 from app.health_router import router as health_router
 from app.queue import already_seen, enqueue_webhook_delivery, ping_redis, release_delivery
+from app.redaction import configure_redacting_logging
 from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
 from app.audit_router import router as audit_router
@@ -27,12 +28,9 @@ from app.store import reconcile_stale_scans
 
 # uvicorn configures only its own loggers, so without this the root level stays at
 # WARNING and every logger.info in the app is discarded — including which database
-# resolved, the one line that makes an API/worker split diagnosable. Matches the
-# format worker.main() already uses so both processes' logs read the same.
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
+# resolved, the one line that makes an API/worker split diagnosable. The shared
+# redacting formatter also scrubs exception text and credential-bearing URLs.
+configure_redacting_logging()
 
 logger = logging.getLogger(__name__)
 

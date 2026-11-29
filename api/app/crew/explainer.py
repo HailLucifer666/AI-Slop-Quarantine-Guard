@@ -17,6 +17,7 @@ import logging
 import httpx
 
 from app.config import settings
+from app.redaction import redact_text
 
 logger = logging.getLogger("crew")
 
@@ -39,18 +40,22 @@ _SYSTEM = (
 
 
 def _build_prompt(finding: dict) -> str:
-    ev = finding.get("evidence") or {}
+    """Minimum sanitized metadata only. Source evidence is deliberately not sent.
+
+    Redaction is defense-in-depth, not a secrecy guarantee: the safest way to keep a
+    credential out of a third-party provider is not to submit the source line at all
+    (CR-HARDENING finding 7).
+    """
     lines = [
-        f"Check: {finding.get('rule_id')} ({finding.get('category')})",
-        f"Confidence: {finding.get('confidence')}",
-        f"File: {finding.get('file_path')}:{finding.get('line_start')}",
-        f"What the Guard found: {finding.get('message')}",
+        f"Check: {redact_text(str(finding.get('rule_id') or ''))} "
+        f"({redact_text(str(finding.get('category') or ''))})",
+        f"Confidence: {redact_text(str(finding.get('confidence') or ''))}",
+        f"File: {redact_text(str(finding.get('file_path') or ''))}:"
+        f"{finding.get('line_start')}",
+        f"What the Guard found: {redact_text(str(finding.get('message') or ''))}",
     ]
-    snippet = ev.get("snippet")
-    if snippet:
-        lines.append(f"Offending line: {snippet.strip()[:300]}")
     if finding.get("fix_suggestion"):
-        lines.append(f"Guard's fix hint: {finding['fix_suggestion']}")
+        lines.append(f"Guard's fix hint: {redact_text(str(finding['fix_suggestion']))}")
     return "\n".join(lines)
 
 

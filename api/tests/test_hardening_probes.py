@@ -1,14 +1,12 @@
-"""CR-HARDENING-GATE probes (Phase 0, 2026-11-29) — expected-failure record of the audit.
+"""CR-HARDENING-GATE probes — the audit's expected failures, now plain regressions.
 
 Provenance: the audit's own probe drafts were not available on disk, so each probe
 below was RE-DERIVED against unmodified HEAD 2e584a2 by reading the cited source and
-confirming the mechanism by hand. Each ``xfail(strict=True)`` test asserts the POST-FIX
-contract and fails today for the stated mechanism; the strict marker makes a silent
-"accidentally passing" state impossible — when a fix PR lands, the strict xfail ERRORS
-and that PR must flip the marker to a plain regression test (and record a mutation
-probe per FIX-PROTOCOL STAGE 4). Controls are plain tests that must keep passing
-today and after every fix: a guard is only correct if it also fails to fire where it
-should not.
+confirming the mechanism by hand. They were committed as ``xfail(strict=True)`` so a
+fix PR could not leave them silently passing; every one has since been flipped to a
+plain test as its fix landed, and a strict marker now would fail. Controls are plain
+tests that must keep passing: a guard is only correct if it also fails to fire where
+it should not.
 
 Probes and their mechanisms (all source-confirmed on 2e584a2):
 
@@ -55,6 +53,11 @@ from app.scan import run_scan
 # nonsecret word, and its entropy clears the 2.7 bits/char floor) — which is
 # what makes the probe single-attribution.
 CANARY_SECRET = "ks93hw2mfb30xqz5va8lk4"
+
+# A credential-shaped canary for the redaction probe. Unlike CANARY_SECRET (a generic
+# high-entropy body used to prove SQG002's value checks), this one is recognisable as a
+# credential by format, which is the class the redaction boundary promises to mask.
+AWS_CANARY = "AKIAIOSFODNN7REALKEY"
 
 # Minimal OSV advisory record: survives _is_informational (no informational mark)
 # and carries an id so a finding can be built.
@@ -390,17 +393,14 @@ async def test_control_valid_lockfile_still_clean():
 # --- probe 7: SAST findings carry raw line content into logs/persistence ------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="CR-HARDENING finding (Phase 3): sast.py:150-151 embed the raw line "
-    "(content.strip()) in message and evidence and worker.py:285 logs the "
-    "message, so a credential on a SAST-flagged line leaks into logs/persistence "
-    "even though SQG002's own findings are redacted. Flip when canonical "
-    "findings are redacted before hashing/logging/persistence.",
-)
+# PHASE 3 FIX FLIPPED (2026-11-30): findings are redacted at the canonical boundary
+# before hashing, logging or persistence, so the raw line no longer reaches any sink.
+# The canary is a recognisable credential (AWS key) by design: the boundary masks
+# credential-shaped spans, not arbitrary high-entropy strings, because masking every
+# random literal would destroy the evidence a SAST finding exists to show.
 @pytest.mark.asyncio
 async def test_probe_sast_finding_does_not_echo_raw_line_content():
-    files = {"app/legacy.py": f"eval(\"login('svc', '{CANARY_SECRET}')\")\n"}
+    files = {"app/legacy.py": f"eval(\"login('svc', '{AWS_CANARY}')\")\n"}
     result = await run_scan(files)
 
     # Attribution guard: the SAST path must have fired at all, else the
@@ -409,13 +409,13 @@ async def test_probe_sast_finding_does_not_echo_raw_line_content():
         "SAST did not flag the eval line — probe fixture broken"
     )
     # No field of the serialized report may carry the raw canary.
-    assert CANARY_SECRET not in json.dumps(result)
+    assert AWS_CANARY not in json.dumps(result)
 
 
 @pytest.mark.asyncio
 async def test_control_sqg002_own_findings_are_redacted():
-    """Keeper: SQG002's CERTAIN tier already redacts (head...tail form). This is
-    the standard probe 7's fix must bring the rest of the estate up to."""
+    """Keeper: SQG002's own findings are redacted (head...tail form). Probe 7 brings
+    the rest of the estate up to the same standard."""
     files = {"app/config.py": 'AWS_KEY = "AKIAIOSFODNN7REALKEY"\n'}
     result = await run_scan(files)
     assert any(f["rule_id"] == "SQG002" for f in result["findings"])

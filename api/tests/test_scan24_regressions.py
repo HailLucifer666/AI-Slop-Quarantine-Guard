@@ -95,7 +95,9 @@ async def test_scan24_sqg006_redis_eval_interface_and_methods_silent():
 
 
 @pytest.mark.asyncio
-async def test_scan24_sqg006_test_eval_harnesses_silent():
+async def test_scan24_sqg006_test_eval_harnesses_are_visible_advisories():
+    """Path is not proof of harm (CR-HARDENING 16). These intentional harnesses
+    used to vanish; they now surface at MEDIUM with an explicit reason and never block."""
     cases = [
         (
             "agents/__tests__/basher.test.ts",
@@ -114,7 +116,10 @@ async def test_scan24_sqg006_test_eval_harnesses_silent():
         files = {path: src}
         added_by_file = {path: list(enumerate(src.splitlines(), 1))}
         findings = await check_sast("", {"files": files, "added_by_file": added_by_file})
-        assert findings == [], f"unexpected SQG006 FP on test path {path}: {findings}"
+        assert len(findings) == 1, path
+        assert findings[0].confidence is Confidence.MEDIUM, path
+        assert findings[0].block_eligible is False, path
+        assert "test/fixture path" in findings[0].message, path
 
 
 @pytest.mark.asyncio
@@ -188,9 +193,10 @@ async def test_scan24_sqg003_attributed_todo_skipped_in_repo_mode_but_flagged_in
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_scan24_synthetic_repro_zero_false_positives():
-    """Full run_scan() over all Scan #24 FP files + the 2 real execSync release scripts:
-    must produce 0 FPs and retain both real SQG006 findings with CWE-78."""
+async def test_end_to_end_scan24_synthetic_repro_keeps_real_findings_and_visible_harness():
+    """Full run_scan() over Scan #24 FP files + the 2 real execSync release scripts:
+    the real findings stay HIGH/CWE-78, and the test-harness eval is now a visible
+    MEDIUM advisory instead of a silent path suppression (CR-HARDENING 16)."""
     files = {
         "cli/src/utils/terminal-watchdog.ts": 'export const OWNER_START_TOKEN = "__FREEBUFF_OWNER_START__";\n',
         "common/src/ads/sponsored-run-failure.ts": 'export const MSG = { needs_api_key: "An API key is required" };\n',
@@ -209,12 +215,17 @@ async def test_end_to_end_scan24_synthetic_repro_zero_false_positives():
     }
     res = await run_scan(files)
     findings = res["findings"]
-    assert len(findings) == 2
-    assert {f["file_path"] for f in findings} == {"cli/scripts/release.ts", "sdk/scripts/release.js"}
+    assert len(findings) == 3
+    real = [f for f in findings if f["file_path"] in {"cli/scripts/release.ts", "sdk/scripts/release.js"}]
+    harness = [f for f in findings if f["file_path"] == "sdk/test/cjs-compatibility/test-imports.js"]
+    assert len(real) == 2 and len(harness) == 1
     assert all(
         f["rule_id"] == "SQG006" and "CWE-78" in f["cwe"] and f["tool"] == "ast"
-        for f in findings
+        for f in real
     )
+    assert harness[0]["confidence"] == "MEDIUM"
+    assert harness[0]["block_eligible"] is False
+    assert "test/fixture path" in harness[0]["message"]
     assert res["verdict"] == "FLAGGED"
     assert res["analytics"]["verdict"] == "FLAGGED"
 
@@ -268,9 +279,10 @@ def test_uv_lock_parses_toml_packages():
 
 
 @pytest.mark.asyncio
-async def test_scan28_static_execsync_and_test_execsync_silent_while_dynamic_fires():
-    """Scan #28 polish: static-string execSync('git add .', opts) has no injection vector
-    (CWE-78 impossible), and test/eval harnesses are skipped; dynamic prod execSync fires."""
+async def test_scan28_static_execsync_silent_test_paths_advisory_and_dynamic_fires():
+    """Scan #28 polish: static-string execSync('git add .', opts) has no injection
+    vector (CWE-78 impossible); test/eval harnesses are now visible MEDIUM advisories
+    rather than silent; dynamic prod execSync stays HIGH with CWE-78."""
     static_src = (
         "import { execSync } from 'node:child_process';\n"
         "execSync('git add .', { cwd: dir, stdio: 'ignore' });\n"
@@ -284,15 +296,21 @@ async def test_scan28_static_execsync_and_test_execsync_silent_while_dynamic_fir
         "import { execSync } from 'node:child_process';\n"
         "execSync(`ps -p ${pid}`);\n"
     )
-    for path, src in [
-        ("sdk/scripts/verify.ts", static_src),
-        ("evals/buffbench/runner.ts", eval_src),
-        ("cli/src/__tests__/clipboard.test.ts", eval_src),
-    ]:
+    static = await check_sast(
+        "", {"files": {"sdk/scripts/verify.ts": static_src},
+             "added_by_file": {"sdk/scripts/verify.ts": list(enumerate(static_src.splitlines(), 1))}}
+    )
+    assert static == []
+
+    for path in ("evals/buffbench/runner.ts", "cli/src/__tests__/clipboard.test.ts"):
         findings = await check_sast(
-            "", {"files": {path: src}, "added_by_file": {path: list(enumerate(src.splitlines(), 1))}}
+            "", {"files": {path: eval_src},
+                 "added_by_file": {path: list(enumerate(eval_src.splitlines(), 1))}}
         )
-        assert findings == [], f"unexpected SQG006 FP on {path}: {findings}"
+        assert len(findings) == 1, path
+        assert findings[0].confidence is Confidence.MEDIUM, path
+        assert findings[0].block_eligible is False, path
+        assert "test/fixture path" in findings[0].message, path
 
     # KEEPER: dynamic template interpolation in prod code MUST still fire with CWE-78
     prod = await check_sast(
@@ -303,6 +321,7 @@ async def test_scan28_static_execsync_and_test_execsync_silent_while_dynamic_fir
         },
     )
     assert len(prod) == 1
+    assert prod[0].confidence is Confidence.HIGH
     assert prod[0].tool == "ast"
     assert "CWE-78" in prod[0].cwe
 
