@@ -276,3 +276,161 @@ def test_clone_url_accepts_public_https_forge():
 def test_clone_url_rejects_unsafe(url):
     with pytest.raises(IngestError):
         validate_clone_url(url)
+
+
+# --- scan #40 regressions: nested ignore scope, .dockerignore, real counts ---------
+
+def test_a_nested_fixture_gitignore_cannot_prune_its_siblings(tmp_path):
+    """Scan #40 (2026-11-30): one fixture's ``*`` was pooled at the repository root
+    and pruned every top-level directory. A nested ignore file owns its own subtree
+    and nothing else."""
+    src = tmp_path / "packages" / "app" / "src"
+    src.mkdir(parents=True)
+    (src / "app.ts").write_text("export const x = 1\n", encoding="utf-8")
+    fixture = tmp_path / "packages" / "app" / "fixtures" / "compare"
+    fixture.mkdir(parents=True)
+    (fixture / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+    (fixture / "session.json").write_text("{}", encoding="utf-8")
+
+    res = walk_dir(str(tmp_path))
+
+    assert "packages/app/src/app.ts" in res.files
+    # The fixture's own files are still scanned: a repo cannot hide a committed file
+    # with an ignore pattern (the F1 invariant), only whole directories are pruned.
+    assert not any("packages/" in note for note in res.suppressed)
+
+
+def test_a_nested_fixture_gitignore_in_a_zip_cannot_prune_siblings():
+    data = _zip({
+        "repo/packages/app/src/app.ts": "export const x = 1\n",
+        "repo/packages/app/fixtures/compare/.gitignore": "*\n!.gitignore\n",
+        "repo/packages/app/fixtures/compare/session.json": "{}",
+    })
+    res = read_zip(data)
+    assert "packages/app/src/app.ts" in res.files
+    assert not any("packages/" in note for note in res.suppressed)
+
+
+def test_dockerignore_no_longer_hides_source(tmp_path):
+    """A bare `tests` in .dockerignore describes a container image, not the repo; it
+    must not remove api tests from the scan (known D1)."""
+    tests = tmp_path / "web" / "tests"
+    tests.mkdir(parents=True)
+    (tests / "a.test.ts").write_text("it('x', () => {})\n", encoding="utf-8")
+    (tmp_path / ".dockerignore").write_text("tests\n", encoding="utf-8")
+
+    res = walk_dir(str(tmp_path))
+    assert "web/tests/a.test.ts" in res.files
+
+
+def test_a_pruned_directory_reports_files_not_one_note(tmp_path):
+    (tmp_path / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    generated = tmp_path / "generated"
+    generated.mkdir()
+    for i in range(3):
+        (generated / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    res = walk_dir(str(tmp_path))
+
+    assert res.files_seen == 5  # app.py + .gitignore + the three pruned files
+    assert res.files_read == 2
+    assert res.unexamined_files == 3
+    assert res.unexamined_by_reason["ignored_directory"] == 3
+    assert any("3 files" in note for note in res.suppressed)
+
+
+def test_memory_budget_truncates_deterministically_and_counts_files(tmp_path, monkeypatch):
+    for i in range(5):
+        # write_bytes: text mode would turn \n into \r\n on Windows and change the size
+        (tmp_path / f"f{i}.py").write_bytes(b"x=1\n")  # 4 bytes each
+    monkeypatch.setattr(ingest, "memory_budget_bytes", lambda: 4)
+
+    res = walk_dir(str(tmp_path))
+
+    assert res.files_read == 1
+    assert res.unexamined_files == 4
+    assert res.truncated is True
+    assert res.unexamined_by_reason["memory_budget"] == 4
+
+
+def test_git_listing_keeps_tracked_files_and_excludes_untracked_ignored(tmp_path):
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("ignored_dir/\ntracked.py\n", encoding="utf-8")
+    (tmp_path / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "added.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "added.py"], cwd=tmp_path, check=True)
+    # -f: tracked.py matches a .gitignore pattern but is still tracked, which is the
+    # exact case git ls-files must keep.
+    subprocess.run(["git", "add", "-f", "tracked.py"], cwd=tmp_path, check=True)
+    ignored = tmp_path / "ignored_dir"
+    ignored.mkdir()
+    (ignored / "untracked.py").write_text("x = 1\n", encoding="utf-8")
+
+    res = walk_dir(str(tmp_path))
+
+    assert "tracked.py" in res.files  # tracked, even though .gitignore matches it
+    assert "added.py" in res.files
+    assert not any(path.startswith("ignored_dir/") for path in res.files)
+
+
+def test_clone_uses_the_configured_timeout_and_no_partial_clone_filter(monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        return _Done()
+
+    monkeypatch.setattr(ingest.shutil, "which", lambda name: "git")
+    monkeypatch.setattr(ingest.subprocess, "run", fake_run)
+    monkeypatch.setattr(ingest, "walk_dir", lambda root: ingest.IngestResult(files={}, counted=True))
+    monkeypatch.setattr(ingest, "head_sha", lambda root: None)
+
+    ingest.clone_repo("https://github.com/owner/repo")
+
+    assert "--filter=blob:none" not in captured["argv"]
+    assert captured["kwargs"]["timeout"] == ingest.CLONE_TIMEOUT_S
+    assert captured["kwargs"]["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+# --- zip spool confinement --------------------------------------------------------
+
+def test_worker_rejects_a_zip_path_outside_the_upload_directory(tmp_path, monkeypatch):
+    """A Redis job is data, not a trusted instruction: a forged zip ref must not read
+    (or delete) a path outside the spool directory."""
+    from app import worker
+
+    outside = tmp_path / "not-a-spool.zip"
+    outside.write_bytes(b"PK\x03\x04")
+    monkeypatch.setattr(worker.settings, "upload_dir", str(tmp_path / "uploads"))
+
+    with pytest.raises(IngestError):
+        worker.ingest_codebase("zip", str(outside))
+
+    assert outside.exists(), "a rejected path must never be deleted"
+
+
+def test_worker_reads_a_spooled_zip_inside_the_upload_directory(tmp_path, monkeypatch):
+    from app import worker
+
+    monkeypatch.setattr(worker.settings, "upload_dir", str(tmp_path))
+    path = tmp_path / "upload.zip"
+    path.write_bytes(_zip({"app.py": "x = 1\n"}))
+
+    result = worker.ingest_codebase("zip", str(path))
+
+    assert "app.py" in result.files
+    assert not path.exists()  # consumed and cleaned up

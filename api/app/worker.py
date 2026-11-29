@@ -69,6 +69,7 @@ from app.ingest import (
     content_hash,
     head_sha,
     read_zip,
+    upload_directory,
     walk_dir,
 )
 from app.queue import (
@@ -377,13 +378,20 @@ def ingest_codebase(source: str, ref: str) -> IngestResult:
     if source == "url":
         return clone_repo(ref)
     if source == "zip":
+        # A job is data from Redis, not a trusted instruction: only a file the API
+        # spooled into the upload directory may be opened or deleted. Without this,
+        # a forged job could read (and then remove) any path the worker can reach.
+        upload_root = os.path.realpath(upload_directory())
+        real_ref = os.path.realpath(ref)
+        if not (real_ref == upload_root or real_ref.startswith(upload_root + os.sep)):
+            raise IngestError("zip path is outside the upload directory")
         try:
-            with open(ref, "rb") as fh:
+            with open(real_ref, "rb") as fh:
                 data = fh.read()
             return read_zip(data)  # an archive has no commit; resolved_sha stays None
         finally:
             try:
-                os.remove(ref)
+                os.remove(real_ref)
             except OSError:
                 pass
     if source == "local":
@@ -459,6 +467,11 @@ async def handle_scan_job(job: dict) -> None:
         result = await run_scan(
             files, ingested.skipped, on_progress=_progress,
             suppressed=ingested.suppressed,
+            unexamined_files=ingested.unexamined_count,
+            files_total=ingested.files_seen or len(files),
+            unexamined_by_reason=ingested.unexamined_by_reason,
+            truncated=ingested.truncated,
+            budget_bytes=ingested.budget_bytes,
         )
 
         # Shadow gate: count findings that WOULD block under the configured rules,

@@ -34,11 +34,13 @@ services:
       GITHUB_WEBHOOK_SECRET: dev_secret
       GITHUB_APP_ID: dev_app_id
       GITHUB_APP_PRIVATE_KEY: "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds9s00...\n-----END RSA PRIVATE KEY-----"
+      UPLOAD_DIR: /var/lib/slopguard/uploads
     depends_on:
       - postgres
       - redis
     volumes:
       - ../api:/app
+      - uploads:/var/lib/slopguard/uploads
 
   worker:
     build:
@@ -52,11 +54,13 @@ services:
       GITHUB_WEBHOOK_SECRET: dev_secret
       GITHUB_APP_ID: dev_app_id
       GITHUB_APP_PRIVATE_KEY: "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds9s00...\n-----END RSA PRIVATE KEY-----"
+      UPLOAD_DIR: /var/lib/slopguard/uploads
     depends_on:
       - postgres
       - redis
     volumes:
       - ../api:/app
+      - uploads:/var/lib/slopguard/uploads
 
   web:
     restart: unless-stopped
@@ -74,3 +78,6 @@ services:
 
 volumes:
   postgres_data:
+  # Shared between api (writes the spooled upload) and worker (reads and deletes it);
+  # separate containers do not share /tmp.
+  uploads:

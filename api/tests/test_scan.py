@@ -296,6 +296,31 @@ async def test_unexamined_files_disqualify_a_clean_verdict():
     assert baseline["analytics"]["files_suppressed"] == 0
 
 
+@pytest.mark.asyncio
+async def test_the_true_file_count_is_used_not_the_entry_counts():
+    """Scan #40: twelve suppressed DIRECTORY notes stood for 15,660 unread FILES, and
+    the report said twelve. The ingest now supplies the file count and the eligible
+    universe, and the scan must carry both through unchanged."""
+    files = {"app/util.py": "def add(a, b):\n    return a + b\n"}
+    result = await run_scan(
+        files,
+        suppressed=["packages/ (11627 files excluded by the repository's own ignore rules)"],
+        unexamined_files=15660,
+        files_total=15703,
+        unexamined_by_reason={"ignored_directory": 15657, "memory_budget": 3},
+        truncated=True,
+        budget_bytes=1024,
+    )
+
+    assert result["coverage"]["unexamined_files"] == 15660
+    assert result["analytics"]["unexamined_files"] == 15660
+    assert result["analytics"]["files_total"] == 15703
+    assert result["analytics"]["files_read"] == 1
+    assert result["analytics"]["unexamined_by_reason"]["ignored_directory"] == 15657
+    assert result["analytics"]["truncated"] is True
+    assert result["analytics"]["clean"] is False
+
+
 # --- the analyzer budget must actually be enforceable -----------------------------
 
 
