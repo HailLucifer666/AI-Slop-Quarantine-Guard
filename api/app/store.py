@@ -10,7 +10,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 
 from app.analyzers.base import RULE_VERSION
 from app.coverage import is_coverage_conclusive, normalize_stored_analytics
@@ -124,6 +124,39 @@ async def touch_scan_heartbeat(scan_id: int) -> None:
         await session.commit()
 
 
+async def fail_stale_scan(scan_id: int, cutoff: datetime, reason: str) -> bool:
+    """Atomically fail a scan only if it is still running and still stale.
+
+    The stale-id SELECT and this write are deliberately separate statements; the
+    WHERE clause re-checks the *current* state at write time. A worker that completed
+    the scan or renewed its heartbeat after selection therefore wins the race.
+    Returns True only when this statement actually transitioned the row.
+    """
+    async with async_session() as session:
+        result = await session.execute(
+            update(Scan)
+            .where(
+                Scan.id == scan_id,
+                Scan.status == "running",
+                or_(
+                    Scan.heartbeat_at < cutoff,
+                    and_(Scan.heartbeat_at.is_(None), Scan.created_at < cutoff),
+                ),
+            )
+            .values(
+                status="failed",
+                error=reason[:2000],
+                progress=None,
+                completed_at=datetime.utcnow(),
+            )
+        )
+        updated = int(getattr(result, "rowcount", 0) or 0)
+        if updated:
+            _audit(session, "scan.failed", {"scan_id": scan_id, "reason": reason[:500]})
+        await session.commit()
+    return bool(updated)
+
+
 async def reconcile_stale_scans() -> list[int]:
     """Fail every running scan whose worker lease has lapsed; return their ids.
 
@@ -132,9 +165,9 @@ async def reconcile_stale_scans() -> list[int]:
     silently leaves the previous scan on screen as if it were the current result —
     the "stale results" symptom. Failing it honestly makes the gap visible instead.
 
-    ``fail_scan`` overwrites unconditionally, so a double-reconcile (worker startup
-    racing the API's periodic pass) is harmless — no lock needed for a single-instance
-    deployment.
+    Candidate selection is only a hint: :func:`fail_stale_scan` re-checks status and
+    lease in one conditional UPDATE, so a completion or renewal after selection is
+    never overwritten by this reconciler.
     """
     cutoff = datetime.utcnow() - timedelta(seconds=STALE_LEASE_SECONDS)
     async with async_session() as session:
@@ -153,17 +186,18 @@ async def reconcile_stale_scans() -> list[int]:
         ).scalars().all()
 
     stale_ids_clean = [sid for sid in stale_ids if sid is not None]
-
+    failed_ids: list[int] = []
+    reason = (
+        f"worker heartbeat lease expired (no update for over {STALE_LEASE_SECONDS}s) — "
+        "the worker process most likely stopped mid-scan. No results were produced; "
+        "re-run the scan."
+    )
     for scan_id in stale_ids_clean:
-        await fail_scan(
-            scan_id,
-            f"worker heartbeat lease expired (no update for over {STALE_LEASE_SECONDS}s) — "
-            "the worker process most likely stopped mid-scan. No results were produced; "
-            "re-run the scan.",
-        )
-    if stale_ids_clean:
-        logger.warning("reconciled %d stale running scan(s): %s", len(stale_ids_clean), stale_ids_clean)
-    return stale_ids_clean
+        if await fail_stale_scan(scan_id, cutoff, reason):
+            failed_ids.append(scan_id)
+    if failed_ids:
+        logger.warning("reconciled %d stale running scan(s): %s", len(failed_ids), failed_ids)
+    return failed_ids
 
 
 async def touch_worker_heartbeat() -> None:
