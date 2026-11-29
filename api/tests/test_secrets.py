@@ -103,6 +103,26 @@ async def test_letters_only_config_path_stays_suppressed():
 
 
 @pytest.mark.asyncio
+async def test_letters_only_random_credential_under_generic_name_is_a_known_residual():
+    """Pins the deliberate residual of the 2026-11-29 narrowing so it cannot drift
+    silently: a lowercase-only colon-separated value whose assignment carries no
+    credential-head word is treated as a storage location EVEN WHEN its tail is
+    random. Entropy cannot separate the two: the config path this rule must keep
+    suppressing measures 3.70 bits/char, this credential 3.90.
+
+    The second assertion is the attribution guard — the same name with a digit in
+    the tail DOES surface, proving the silence above is the letters-only rule and
+    not an assignment the scanner never matched. Changing this test means changing
+    that decision.
+    """
+    suppressed = _diff("app/auth.py", ['api_token = "svc:ahfuqiwuerjhasdkfjhqwe"'])
+    assert await check_secrets(suppressed, {}) == []
+
+    surfaced = _diff("app/auth.py", ['api_token = "svc:ahfuqiwuerjhasdkfjhqwe9"'])
+    assert len(await check_secrets(surfaced, {})) == 1
+
+
+@pytest.mark.asyncio
 async def test_lowercase_colon_passphrase_surfaces():
     """Keeper: a lowercase passphrase after a colon-shaped prefix is credential
     material, not a location name — it must not hide behind the identifier path."""
