@@ -360,3 +360,70 @@ async def test_the_event_loop_stays_free_while_a_sync_analyzer_runs(monkeypatch)
 
     # ~20 ticks are due across a 1s analyzer; zero means the loop was blocked outright.
     assert len(ticks) > 5, f"event loop was starved: only {len(ticks)} ticks"
+
+
+@pytest.mark.asyncio
+async def test_npm_alias_pin_reaches_osv_with_target_and_version():
+    """CR-HARDENING Phase 1 (2026-11-29), end to end: an npm alias whose target
+    version carries a known advisory must reach the OSV batch as
+    (npm, typescript, 7.0.2) and produce a SQG004 finding. The pre-fix code
+    stored the raw `npm:typescript@7.0.2` spec as the version, so the
+    exact-semver filter silently dropped the pin — recorded queries stayed
+    empty, which is the defect's fingerprint."""
+    import json as _json
+
+    from app.registries import Existence
+
+    recorded_pins: list = []
+
+    async def exists(_ecosystem, _name, _client=None):
+        return Existence.EXISTS
+
+    async def batch(pins, _client=None):
+        recorded_pins.extend(pins)
+        return {p: [{"id": "GHSA-0000-test-probe", "affected": [], "database_specific": {}}] for p in pins}
+
+    async def mit(_ecosystem, _name, _client=None):
+        return "MIT"
+
+    files = {"package.json": _json.dumps({"dependencies": {"typescript-7": "npm:typescript@7.0.2"}})}
+    result = await run_scan(files, overrides={"check_exists": exists, "query_batch": batch, "fetch_license": mit})
+
+    assert ("npm", "typescript", "7.0.2") in recorded_pins, (
+        f"alias pin never queried; queried={recorded_pins!r}"
+    )
+    assert any(f["rule_id"] == "SQG004" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_npm_alias_range_stays_unresolved_not_invented():
+    """The alias fix resolves the NAME to the target and reports the range AS
+    DECLARED — a caret range is not an installed version, so SQG004 must skip
+    it rather than query a guessed version (never invent pins)."""
+    import json as _json
+
+    from app.registries import Existence
+
+    recorded_pins: list = []
+
+    async def exists(_ecosystem, _name, _client=None):
+        return Existence.EXISTS
+
+    async def batch(pins, _client=None):
+        recorded_pins.extend(pins)
+        return {p: [] for p in pins}
+
+    async def mit(_ecosystem, _name, _client=None):
+        return "MIT"
+
+    # The range embeds "1.0.0" deliberately: an implementation that INVENTED an
+    # installed version (e.g. a default like 1.0.0) would anchor it on this line
+    # and query OSV — which this test must catch, not wave through.
+    files = {"package.json": _json.dumps({"dependencies": {"react-next": "npm:react@>=1.0.0"}})}
+    result = await run_scan(files, overrides={"check_exists": exists, "query_batch": batch, "fetch_license": mit})
+
+    # No OSV query AT ALL may leave this scan: a range is not an installed
+    # version, so nothing here is checkable — not under the declared range and
+    # not under any invented pin.
+    assert recorded_pins == [], f"ranged alias produced OSV queries: {recorded_pins!r}"
+    assert result["findings"] == []
