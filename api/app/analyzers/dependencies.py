@@ -206,6 +206,19 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
             parts = directory.split("/") if directory else []
             # Every ancestor directory from the manifest's own up to the repository
             # root, closest first; later (higher) files can only add scopes.
+            #
+            # This is WIDER than npm, deliberately. npm reads the project .npmrc at the
+            # nearest package root, so a repo root .npmrc does not literally apply to a
+            # nested package that is not a workspace. We apply it anyway: the cost of
+            # being narrow is a false CERTAIN block on a private package, and this
+            # product must never block on an absence it cannot prove. The cost of being
+            # wide is a real hallucination reported as a HIGH advisory instead of a
+            # block - a missed block, which is the side this analyzer is calibrated to
+            # err on. A sibling's .npmrc is still excluded: it is not on npm's lookup
+            # path at any depth, so including it would buy nothing and cost the same.
+            #
+            # Cost to know about: this is one sequential fetch per ancestor per
+            # distinct directory (cached per directory within a scan).
             for depth in range(len(parts), -1, -1):
                 candidate = "/".join(parts[:depth] + [".npmrc"])
                 content = await fetch_file(candidate)
