@@ -76,7 +76,7 @@ _OSV_ECOSYSTEM = {
 _TIMEOUT = 8.0
 _RETRIES = 2
 _BATCH_SIZE = 1000   # OSV /v1/querybatch accepts up to 1000 queries per request
-_MAX_PINS = 2000     # safety cap on unique deps queried per scan (logged if exceeded)
+_MAX_PINS = 20_000   # safety cap on unique deps queried per scan (logged if exceeded)
 
 # A (ecosystem, name, version) dependency pin.
 Pin = Tuple[str, str, str]
