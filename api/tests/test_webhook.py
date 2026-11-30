@@ -171,3 +171,99 @@ def test_malformed_json_does_not_consume_the_delivery_guid(client):
     resp = _post(client, b"{not json", guid="guid-bad")
     assert resp.status_code == 400
     assert "guid-bad" not in client.seen
+
+
+def test_a_redis_outage_during_enqueue_also_releases_the_claim(client, monkeypatch):
+    """The redis-specific branch returns 503 *and* must release the claim.
+
+    The generic-exception branch already did; this one returned 503 with the key
+    still SET, so every GitHub retry was answered "duplicate" and the PR was never
+    analysed. Different branch, same obligation.
+    """
+    import redis
+
+    async def failing_enqueue(guid, event, payload):
+        raise redis.exceptions.ConnectionError("redis down")
+
+    body = json.dumps({"action": "opened"}).encode()
+    monkeypatch.setattr(main, "enqueue_webhook_delivery", failing_enqueue)
+
+    resp = _post(client, body, guid="guid-503")
+
+    assert resp.status_code == 503
+    assert "guid-503" not in client.seen
+
+
+@pytest.mark.asyncio
+async def test_the_webhook_body_cap_rejects_a_declared_oversize_body():
+    """The handler used to buffer `await request.body()` with no ceiling."""
+    from starlette.requests import Request
+
+    async def receive():
+        raise AssertionError("the body must not be read past the declared cap")
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"content-length", str(main.MAX_WEBHOOK_BYTES + 1).encode())
+            ],
+        },
+        receive,
+    )
+
+    with pytest.raises(main.HTTPException) as exc:
+        await main._read_body_capped(request, main.MAX_WEBHOOK_BYTES)
+
+    assert exc.value.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_the_webhook_body_cap_counts_chunked_bodies():
+    from starlette.requests import Request
+
+    chunks = [b"x" * 8, b"y" * 8]
+
+    async def receive():
+        if chunks:
+            return {"type": "http.request", "body": chunks.pop(0), "more_body": bool(chunks)}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request({"type": "http", "headers": []}, receive)
+
+    with pytest.raises(main.HTTPException) as exc:
+        await main._read_body_capped(request, 10)
+
+    assert exc.value.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_the_cap_is_a_ceiling_and_a_body_exactly_at_it_passes():
+    """The adjacent case a one-off guard gets wrong: cap-1 bytes must be accepted.
+
+    Uses a tiny cap so the boundary is exercised exactly rather than against 26 MB.
+    """
+    from starlette.requests import Request
+
+    async def receive():
+        return {"type": "http.request", "body": b"12345678", "more_body": False}
+
+    request = Request({"type": "http", "headers": [(b"content-length", b"8")]}, receive)
+
+    assert await main._read_body_capped(request, 8) == b"12345678"
+
+
+def test_the_route_actually_calls_the_cap(client, monkeypatch):
+    """A correct helper proves nothing about whether the handler uses it.
+
+    Every test above drives _read_body_capped directly, so the suite would stay green
+    if github_webhook went back to `await request.body()`. Patching the constant keeps
+    this cheap - 200 bytes against a 64-byte cap takes the same branch a multi-MB body
+    would - and the failed delivery must not reach the queue.
+    """
+    monkeypatch.setattr(main, "MAX_WEBHOOK_BYTES", 64)
+
+    resp = _post(client, b"x" * 200, guid="guid-oversize")
+
+    assert resp.status_code == 413
+    assert client.enqueued == []

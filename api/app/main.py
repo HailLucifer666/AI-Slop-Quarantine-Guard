@@ -34,6 +34,37 @@ configure_redacting_logging()
 
 logger = logging.getLogger(__name__)
 
+# The cap exists so an unauthenticated request cannot make the API buffer a multi-GB
+# body before the signature check even runs. It is set to GitHub's own documented
+# ceiling ("Payloads are capped at 25 MB", docs.github.com webhook events), so no
+# legitimate delivery is ever refused: a tighter number would buy nothing — the
+# buffer is bounded either way — while turning a real event into a failed delivery.
+# 1 MiB of headroom covers any framing difference in the transport.
+MAX_WEBHOOK_BYTES = 26 * 1024 * 1024
+
+
+async def _read_body_capped(request: Request, cap: int) -> bytes:
+    """Read a request body without ever holding more than `cap` bytes.
+
+    Content-Length is checked first (the cheap rejection); the streaming count is the
+    enforcement for chunked bodies, where no Content-Length is sent at all.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise HTTPException(status_code=413, detail="request body too large")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 # How often the API re-checks for scans whose worker died. The worker runs the same
 # reconciler at startup, but only the API can unwedge the dashboard when the worker
 # never comes back at all — which is the case that actually stranded users.
@@ -107,7 +138,7 @@ async def github_webhook(request: Request):
     No analysis happens here — that's the worker's job (Phase 2). The point is
     to ACK in well under 10s so GitHub never times out and retries.
     """
-    raw_body = await request.body()
+    raw_body = await _read_body_capped(request, MAX_WEBHOOK_BYTES)
     signature = request.headers.get("X-Hub-Signature-256", "")
     delivery_guid = request.headers.get("X-GitHub-Delivery", "")
     event = request.headers.get("X-GitHub-Event", "")
@@ -141,6 +172,11 @@ async def github_webhook(request: Request):
             return JSONResponse({"status": "duplicate"}, status_code=200)
         await enqueue_webhook_delivery(delivery_guid, event, payload)
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, OSError):
+        # A claim may have been SET before the enqueue LPUSH failed. Never leave it
+        # behind: GitHub's retry would then be answered "duplicate" and the PR would
+        # never be analyzed. The release itself may also fail while Redis is down;
+        # that is logged by the helper and cannot be improved here.
+        await release_delivery(delivery_guid)
         raise HTTPException(
             status_code=503,
             detail="Webhook processing unavailable (Redis not reachable).",
