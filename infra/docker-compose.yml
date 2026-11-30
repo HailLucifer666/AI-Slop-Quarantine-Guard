@@ -18,7 +18,10 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      # Loopback only. Publishing 6379 on every interface makes an unauthenticated
+      # Redis the worker's control plane: anyone who can reach it can read/delete
+      # keys and inject jobs (including file paths the worker would open).
+      - "127.0.0.1:6379:6379"
 
   api:
     build:
