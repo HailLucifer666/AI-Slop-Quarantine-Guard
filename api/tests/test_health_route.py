@@ -8,10 +8,12 @@ database path names the deployment layout, and a driver error quotes the connect
 string.
 """
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app import health_router, main
+from app import engines, health_router, main
 
 
 class _ExplodingSession:
@@ -48,12 +50,14 @@ async def _stub_worker_status() -> dict:
 
 @pytest.fixture
 def health_client(monkeypatch):
-    """Client with the two probes that shell out or read the clock stubbed.
+    """Client with the probes that shell out or read the clock neutralised.
 
-    The database and redis probes — the two fields this file is about — are left to
-    each test to arrange, because that is the branch under test.
+    The engine block is NOT stubbed away: an earlier version replaced
+    ``availability`` with ``{}``, which hid the fact that the real payload publishes
+    each binary's absolute path - a fixture more generous than production. Instead
+    ``which`` returns None, so the real code path runs and spawns no subprocess.
     """
-    monkeypatch.setattr(health_router, "availability", lambda: {})
+    monkeypatch.setattr(engines.shutil, "which", lambda name: None)
     monkeypatch.setattr(health_router, "_worker_status", _stub_worker_status)
     return TestClient(main.app)
 
@@ -64,6 +68,30 @@ async def test_the_database_probe_publishes_no_filesystem_path():
 
     assert "path" not in status
     assert status["dialect"]  # the dialect is enough to identify the backend
+    # The split-database diagnostic survives as a fingerprint, not a published path.
+    assert len(status["database_id"]) == 12
+
+
+def test_the_health_route_publishes_no_absolute_binary_path(health_client, monkeypatch):
+    """`engines` embeds each scanner's location, and it used to be the full path.
+
+    A public readiness route that names C:/Users/<name>/AppData/... hands an attacker
+    the account and layout, and the first version of this redaction pass stubbed this
+    block out of the response in tests, so nothing could see it.
+    """
+    absolute = r"C:\Users\acarg\AppData\Local\Programs\semgrep\semgrep.exe"
+    monkeypatch.setattr(engines.shutil, "which", lambda name: absolute)
+
+    resp = health_client.get("/api/health")
+
+    assert resp.status_code == 200
+    assert "AppData" not in resp.text
+    assert "Users" not in resp.text
+    engines_payload = resp.json()["engines"]["engines"]
+    assert engines_payload  # the block is present, not stubbed away
+    for entry in engines_payload.values():
+        assert "\\" not in (entry.get("binary") or "")
+        assert "/" not in (entry.get("binary") or "")
 
 
 def test_the_health_route_does_not_echo_a_database_error(health_client, monkeypatch):
@@ -89,3 +117,38 @@ def test_the_health_route_does_not_echo_the_redis_url(health_client, monkeypatch
     assert "hunter2" not in resp.text
     assert "cache.internal" not in resp.text
     assert resp.json()["redis"]["error"] == "ConnectionError"
+
+
+@pytest.mark.asyncio
+async def test_the_engine_probe_runs_off_the_event_loop(monkeypatch):
+    """availability() calls subprocess.run synchronously, up to five times.
+
+    On the request path of an unauthenticated route, one hung engine binary stalls
+    every other request this process is serving - a DoS that costs an attacker nothing.
+
+    Driven by awaiting the route coroutine directly rather than through TestClient:
+    TestClient already runs the app on its own thread, so comparing thread ids there
+    would pass whether or not the probe is offloaded (measured 2026-11-30 - that
+    version of this test stayed green with the offload removed).
+
+    Probe, run 2026-11-30: replacing `await asyncio.to_thread(availability)` with a
+    direct call fails this assertion.
+    """
+    loop_thread = threading.get_ident()
+    seen = {}
+
+    def fake_availability():
+        seen["thread"] = threading.get_ident()
+        return {}
+
+    async def fast_status():
+        return {"reachable": True, "considered_alive": True, "error": None}
+
+    monkeypatch.setattr(health_router, "availability", fake_availability)
+    monkeypatch.setattr(health_router, "_database_status", fast_status)
+    monkeypatch.setattr(health_router, "_redis_status", fast_status)
+    monkeypatch.setattr(health_router, "_worker_status", fast_status)
+
+    await health_router.health()
+
+    assert seen["thread"] != loop_thread
