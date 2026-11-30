@@ -39,8 +39,9 @@ WORKER_ALIVE_WINDOW_S = 60
 
 
 async def _database_status() -> dict:
+    # Public, unauthenticated route: report health, not the host's filesystem layout
+    # or a connection string. The dialect is enough to identify the backend.
     status: dict = {
-        "path": engine.url.database,
         "dialect": engine.dialect.name,
         "reachable": False,
         "scans_row_count": None,
@@ -52,7 +53,7 @@ async def _database_status() -> dict:
             status["scans_row_count"] = result.scalar_one()
         status["reachable"] = True
     except Exception as exc:  # noqa: BLE001 — report the failure, don't raise it
-        status["error"] = str(exc)[:300]
+        status["error"] = type(exc).__name__
     return status
 
 
@@ -66,7 +67,12 @@ async def _redis_status() -> dict:
         status["scan_queue_depth"] = await _await_result(client.llen(SCAN_QUEUE_KEY))
         status["reachable"] = True
     except Exception as exc:  # noqa: BLE001
-        status["error"] = str(exc)[:300]
+        # Same rule as the database probe above: this route is public, and a driver
+        # error quotes the connection string (host, port, sometimes credentials).
+        # The exception type still separates "refused" from "timed out"; the message
+        # goes to the log, where the redacting formatter owns it.
+        logger.warning("redis probe failed: %s", exc)
+        status["error"] = type(exc).__name__
     return status
 
 
@@ -80,7 +86,10 @@ async def _worker_status() -> dict:
     try:
         last: Optional[datetime] = await get_worker_heartbeat()
     except Exception as exc:  # noqa: BLE001
-        status["error"] = str(exc)[:300]
+        # Reading the heartbeat means reading the database; its errors quote the
+        # database path, which is exactly what the probe above stopped publishing.
+        logger.warning("worker heartbeat probe failed: %s", exc)
+        status["error"] = type(exc).__name__
         return status
     if last is None:
         # No worker has ever reported in against this database.
