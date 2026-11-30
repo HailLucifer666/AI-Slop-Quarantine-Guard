@@ -34,7 +34,19 @@ def parse_diff(diff_text: str) -> List[Tuple[str, int, str]]:
     old_left = 0
     new_left = 0
 
-    for line in diff_text.splitlines():
+    # Split on "\n" alone, never str.splitlines(). splitlines() also breaks on \x0b,
+    # \x0c, \x1c-\x1e, \x85, \u2028 and \u2029 - characters that occur INSIDE file
+    # content (a form feed as a page break in Python source is ordinary). Where it
+    # breaks, it fabricates a prefix-less line, which this parser counts as context:
+    # the hunk's declared counts run out early, the hunk closes, and every later
+    # added line in it is dropped - a secret hidden by one control character, the
+    # exact failure this parser was rewritten to prevent.
+    lines = diff_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # the trailing newline terminates the last line, it does not start one
+
+    for raw_line in lines:
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line.startswith("diff --git "):
             current_file = None
             in_hunk = False

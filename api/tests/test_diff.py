@@ -1,5 +1,7 @@
 """Test unified-diff parsing into added lines with correct new-file line numbers."""
 
+import pytest
+
 from app.diff import parse_diff
 
 SAMPLE = """\
@@ -143,3 +145,36 @@ def test_an_unreadable_hunk_header_does_not_swallow_the_rest_of_the_hunk():
     contents = [content for _f, _l, content in parse_diff(diff)]
 
     assert contents == ["SECRET = 'AKIAIOSFODNN7REALKEY'", "second = 'also added'"]
+
+
+@pytest.mark.parametrize(
+    "separator",
+    ["\x0c", "\x0b", "\x85", "\u2028", "\u2029"],
+    ids=["form-feed", "vertical-tab", "nel", "line-sep", "para-sep"],
+)
+def test_a_unicode_line_break_inside_content_cannot_hide_later_lines(separator):
+    """str.splitlines() splits on far more than \\n - including a form feed, which is
+    an ordinary page break in real Python source.
+
+    Where it split, it fabricated a prefix-less line; this parser counted that line as
+    *context*, so the hunk's declared counts ran out one line early, the hunk closed,
+    and every added line after it was skipped. One control character inside content
+    hid the rest of the file from every analyzer.
+
+    Probe, run 2026-11-30: restoring `diff_text.splitlines()` drops the AWS key line
+    and returns only ('x.py', 2, 'FIRST').
+    """
+    diff = (
+        "--- a/x.py\n"
+        "+++ b/x.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " ctx\n"
+        f"+FIRST{separator}SECOND\n"
+        "-removed\n"
+        "+AWS_KEY = 'AKIAIOSFODNN7REALKEY'\n"
+    )
+
+    added = parse_diff(diff)
+
+    assert ("x.py", 2, f"FIRST{separator}SECOND") in added
+    assert ("x.py", 3, "AWS_KEY = 'AKIAIOSFODNN7REALKEY'") in added
