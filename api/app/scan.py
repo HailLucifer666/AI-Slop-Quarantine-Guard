@@ -17,6 +17,7 @@ from typing import Awaitable, Callable, Dict, List, Optional
 
 from app.analyzers.base import Confidence, CoverageIssue, Finding, finalize
 from app.analyzers.dependencies import check_dependencies
+from app.analyzers.ast_ctx import BoundedAstCache
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
 from app.analyzers.sast import check_sast
@@ -30,8 +31,8 @@ from app.config import settings
 from app.coverage import (
     CAPABILITIES,
     ERRORED,
+    NOT_APPLICABLE,
     NOT_RUN_DISABLED,
-    NOT_RUN_UNSUPPORTED,
     TIMED_OUT,
     RuleCoverage,
     note_analyzer_issues,
@@ -59,10 +60,11 @@ ANALYZER_BUDGET = 90.0
 # loop was starved for the whole run (which is what would let store's 300s lease lapse
 # and get a healthy scan reconciled to "failed").
 #
-# Note what was actually protecting this path before: the ingest caps, not the timeout.
-# Measured at the 50MB ceiling the worst of these is ~23s, far inside the 90s budget.
-# Raise MAX_TOTAL_BYTES/MAX_FILES, or add a slower rule, and that stops being true —
-# so do not delete this wrapper on the grounds that "it never times out anyway".
+# Note what protects this path now: the offload wrapper below, plus the adaptive rule
+# budget (90s + 20ms per ingested file, overridable). The old fixed 50 MB ingest
+# ceiling that used to bound these analyzers is gone — a large repository now reaches
+# them with far more work, so do not delete this wrapper on the grounds that "it never
+# times out anyway".
 SYNC_RULES = frozenset({"SQG002", "SQG003", "SQG006"})
 
 
@@ -155,11 +157,18 @@ def aggregate(
     skipped: List[str],
     coverage: Optional[dict] = None,
     suppressed: Optional[List[str]] = None,
+    *,
+    files_total: Optional[int] = None,
+    unexamined_by_reason: Optional[Dict[str, int]] = None,
+    truncated: bool = False,
+    budget_bytes: int = 0,
 ) -> dict:
     """Roll findings up into the analytics the dashboard renders.
 
     ``clean`` comes from the coverage rollup, not from ``len(findings) == 0``: a scan
     where three of seven checks never ran has not established that anything is clean.
+    ``files_total`` is the eligible universe, so the dashboard can show "read / total"
+    instead of dividing by the files that happened to be read.
     """
     by_confidence = {c.value: 0 for c in Confidence}
     by_rule: Dict[str, int] = {}
@@ -180,6 +189,8 @@ def aggregate(
         "block_eligible": block_eligible,
         "top_files": [{"file_path": p, "count": n} for p, n in top_files],
         "files_scanned": files_scanned,
+        "files_total": files_total if files_total is not None else files_scanned,
+        "files_read": files_scanned,
         "files_skipped": len(skipped),
         # Reported apart from files_skipped: the cause differs, so the sentence the user
         # needs differs. Both feed coverage.summarize's unexamined count.
@@ -190,8 +201,13 @@ def aggregate(
         "fully_covered": bool(coverage.get("fully_covered", False)),
         "rules_ran": coverage.get("rules_ran", 0),
         "rules_total": coverage.get("rules_total", 0),
+        "rules_applicable": coverage.get("rules_applicable", coverage.get("rules_total", 0)),
+        "rules_not_applicable": coverage.get("rules_not_applicable", 0),
         "rules_incomplete": coverage.get("rules_incomplete", 0),
         "unexamined_files": coverage.get("unexamined_files", 0),
+        "unexamined_by_reason": dict(unexamined_by_reason or {}),
+        "truncated": truncated,
+        "budget_bytes": budget_bytes,
     }
 
 
@@ -204,6 +220,11 @@ async def run_scan(
     on_progress: Optional[ProgressCb] = None,
     overrides: Optional[Dict[str, Callable]] = None,
     suppressed: Optional[List[str]] = None,
+    unexamined_files: Optional[int] = None,
+    files_total: Optional[int] = None,
+    unexamined_by_reason: Optional[Dict[str, int]] = None,
+    truncated: bool = False,
+    budget_bytes: int = 0,
 ) -> dict:
     """Run all 7 analyzers over a whole codebase and aggregate the results.
 
@@ -213,6 +234,14 @@ async def run_scan(
         suppressed: paths excluded by the scanned repository's OWN ignore rules. Kept
             separate from ``skipped`` because the cause — and therefore the wording the
             user needs — is different. Both count as unexamined.
+        unexamined_files: the true count of eligible files ingest did not read. Falls
+            back to the entry counts of skipped+suppressed, which is only correct for a
+            caller that never had a file inventory.
+        files_total: the eligible universe (read + unexamined), for an honest
+            denominator; defaults to the number read.
+        unexamined_by_reason: why those files were not read (ignored_directory,
+            memory_budget, file_size_cap, unreadable).
+        truncated: True when the memory budget stopped the read.
         on_progress: optional async callback invoked before each analyzer and once
             before reporting, with a real {phase, index, total, findings_so_far,
             files_total} payload — honest phase progress, no invented %/ETA.
@@ -228,6 +257,19 @@ async def run_scan(
     skipped = skipped or []
     suppressed = suppressed or []
     overrides = overrides or {}
+    files_read_count = len(files)
+    repository_files = files_total if files_total is not None else files_read_count
+    unexamined_count = (
+        unexamined_files
+        if unexamined_files is not None
+        else len(skipped) + len(suppressed)
+    )
+    # A fixed 90s budget was measured against a 5,000-file / 50 MB ceiling; with real
+    # repositories that number would time out a healthy rule. Scale with the work, and
+    # let an operator pin an explicit ceiling when one is wanted.
+    rule_budget = settings.scan_rule_timeout_s or (
+        ANALYZER_BUDGET + 0.02 * files_read_count
+    )
     started = time.monotonic()
 
     # Pre-parse added lines directly from the file map ONCE instead of building a
@@ -257,7 +299,9 @@ async def run_scan(
         # Whole-repo fast path + shared Tree-sitter AST cache + mode tag.
         "files": files,
         "added_by_file": added_by_file,
-        "ast_cache": {},
+        "ast_cache": BoundedAstCache(
+            settings.scan_ast_cache_entries, settings.scan_ast_cache_bytes
+        ),
         "mode": "repo",
     }
     fetch4 = _local_fetch_four(files)
@@ -307,7 +351,7 @@ async def run_scan(
             )
 
         coverage = plan_rule(rule_id, census)
-        if not coverage.covered and coverage.status == NOT_RUN_UNSUPPORTED:
+        if not coverage.covered and coverage.status == NOT_APPLICABLE:
             return [], coverage
 
         rule_started = time.monotonic()
@@ -315,12 +359,12 @@ async def run_scan(
         issues: List[CoverageIssue] = []
         scoped_context = {**repo_context, "coverage_issues": issues}
         try:
-            produced = await _run_analyzer(rule_id, lambda: run(scoped_context), ANALYZER_BUDGET)
+            produced = await _run_analyzer(rule_id, lambda: run(scoped_context), rule_budget)
             coverage.findings = len(produced)
         except asyncio.TimeoutError:
             coverage.status = TIMED_OUT
-            coverage.detail = f"exceeded its {ANALYZER_BUDGET:.0f}s budget and was stopped"
-            logger.warning("analyzer %s (%s) exceeded %ss budget — skipped", phase, rule_id, ANALYZER_BUDGET)
+            coverage.detail = f"exceeded its {rule_budget:.0f}s budget and was stopped"
+            logger.warning("analyzer %s (%s) exceeded %ss budget — skipped", phase, rule_id, rule_budget)
         except Exception as exc:  # noqa: BLE001 — one broken rule must not void the scan
             coverage.status = ERRORED
             coverage.detail = f"failed with an internal error: {exc}"[:300]
@@ -363,7 +407,7 @@ async def run_scan(
     note_missing_engines(coverages, rules_missing_an_engine(engine_status))
 
     # Files nobody read cannot coexist with a clean verdict — see summarize.
-    coverage_summary = summarize(coverages, unexamined_count=len(skipped) + len(suppressed))
+    coverage_summary = summarize(coverages, unexamined_count=unexamined_count)
     verdict = decide(
         GateInput(
             findings=findings,
@@ -372,7 +416,17 @@ async def run_scan(
             block_mode=False,
         )
     )
-    analytics = aggregate(findings, len(files), skipped, coverage_summary, suppressed)
+    analytics = aggregate(
+        findings,
+        files_read_count,
+        skipped,
+        coverage_summary,
+        suppressed,
+        files_total=repository_files,
+        unexamined_by_reason=unexamined_by_reason,
+        truncated=truncated,
+        budget_bytes=budget_bytes,
+    )
     analytics["verdict"] = verdict.value
     duration_ms = int((time.monotonic() - started) * 1000)
     return {
@@ -380,6 +434,12 @@ async def run_scan(
         "findings": [finding_to_dict(f) for f in findings],
         "analytics": analytics,
         "coverage": coverage_summary,
+        "files_total": repository_files,
+        "files_read": files_read_count,
+        "unexamined_files": unexamined_count,
+        "unexamined_by_reason": dict(unexamined_by_reason or {}),
+        "truncated": truncated,
+        "budget_bytes": budget_bytes,
         # Clustered view, so 318 real TODOs cannot bury 3 real secrets. Every finding
         # still appears above; this is structure, not filtering.
         "groups": summarize_groups(group_findings(findings)),

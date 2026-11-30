@@ -132,8 +132,12 @@ async def test_zip_upload_spools_to_disk_and_enqueues(api):
     assert resp.status_code == 202
     job = enqueued[0]
     assert job["source"] == "zip"
-    # ref is a temp path the worker will read + delete; it exists right now.
+    # ref is a temp path the worker will read + delete; it exists right now, and it
+    # lives inside the shared upload dir so a separate worker container can see it.
+    from app.ingest import upload_directory
+
     assert os.path.exists(job["ref"])
+    assert os.path.realpath(job["ref"]).startswith(os.path.realpath(upload_directory()) + os.sep)
     os.remove(job["ref"])  # the fake enqueue skips the worker, so clean up here
 
     detail = await client.get(f"/api/scans/{job['scan_id']}")

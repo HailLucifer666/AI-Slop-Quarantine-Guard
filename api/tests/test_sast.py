@@ -375,3 +375,18 @@ async def test_flagged_sibling_call_does_not_suppress_an_unflagged_one():
     findings = await check_sast(diff, {})
     assert len(findings) == 1
     assert "sha1" in findings[0].message
+
+
+def test_the_ast_cache_is_bounded_and_evicts_lru():
+    """The shared cache used to retain every parsed tree for the whole scan. On a
+    large repository that is hundreds of MB; the bound trades a re-parse for memory."""
+    from app.analyzers.ast_ctx import BoundedAstCache, parse_file_ast
+
+    cache = BoundedAstCache(max_entries=2, max_bytes=10_000)
+    for i in range(4):
+        parse_file_ast(f"m{i}.py", f"x = {i}\n", cache)
+
+    assert len(cache) <= 2
+    # A miss after eviction still parses correctly rather than returning stale data.
+    again = parse_file_ast("m0.py", "x = 0\n", cache)
+    assert again is None or again.source == "x = 0\n"

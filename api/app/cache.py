@@ -11,8 +11,10 @@ Two hard rules, both inherited from the analyzers' honesty model:
   outage into a false "couldn't verify". Only definitive results are stored.
 """
 
+import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -33,23 +35,80 @@ logger = logging.getLogger("cache")
 # Registry existence / license / vuln status changes slowly; an hour keeps a busy
 # scan fast without serving badly stale data.
 _TTL_SECONDS = 3600
+# Redis is an optimization, never a dependency. A down Redis must cost ONE bounded
+# wait, not one wait per cache call: without this switch a repo scan with 2,000 OSV
+# pins spent 2s of socket timeout per pin — over an hour — while the analyses
+# themselves were healthy. After a failure, skip the cache for this long.
+_CACHE_TIMEOUT_S = 2.5
+_CACHE_RETRY_S = 30.0
+_cache_down_until = 0.0
+
+
+def _cache_available() -> bool:
+    return time.monotonic() >= _cache_down_until
+
+
+def _mark_cache_down() -> None:
+    global _cache_down_until
+    _cache_down_until = time.monotonic() + _CACHE_RETRY_S
 
 
 async def _get(key: str) -> Optional[str]:
+    if not _cache_available():
+        return None
     try:
-        val = await get_redis().get(key)
+        val = await asyncio.wait_for(get_redis().get(key), timeout=_CACHE_TIMEOUT_S)
         if isinstance(val, bytes):
             return val.decode("utf-8", errors="replace")
         return val if isinstance(val, str) else None
     except Exception:  # noqa: BLE001 — Redis down → cache miss, never fatal
+        _mark_cache_down()
         return None
 
 
 async def _set(key: str, value: str) -> None:
+    if not _cache_available():
+        return
     try:
-        await get_redis().set(key, value, ex=_TTL_SECONDS)
+        await asyncio.wait_for(
+            get_redis().set(key, value, ex=_TTL_SECONDS), timeout=_CACHE_TIMEOUT_S
+        )
     except Exception:  # noqa: BLE001
+        _mark_cache_down()
         logger.debug("cache set dropped for %s", key)
+
+
+async def _mget(keys: list[str]) -> list[Optional[str]]:
+    """One round trip for many keys. A cache outage returns misses, never blocks."""
+    if not keys or not _cache_available():
+        return [None] * len(keys)
+    try:
+        values = await asyncio.wait_for(
+            get_redis().mget(keys), timeout=_CACHE_TIMEOUT_S + len(keys) * 0.001
+        )
+    except Exception:  # noqa: BLE001
+        _mark_cache_down()
+        return [None] * len(keys)
+    return [
+        v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v
+        for v in values
+    ]
+
+
+async def _mset(pairs: list[tuple[str, str]]) -> None:
+    """One pipelined round trip for many keys, preserving the per-key TTL."""
+    if not pairs or not _cache_available():
+        return
+    try:
+        pipe = get_redis().pipeline(transaction=False)
+        for key, value in pairs:
+            pipe.set(key, value, ex=_TTL_SECONDS)
+        await asyncio.wait_for(
+            pipe.execute(), timeout=_CACHE_TIMEOUT_S + len(pairs) * 0.001
+        )
+    except Exception:  # noqa: BLE001
+        _mark_cache_down()
+        logger.debug("cache mset dropped for %d keys", len(pairs))
 
 
 async def cached_existence(
@@ -115,9 +174,8 @@ async def cached_osv_batch(pins: list, client: httpx.AsyncClient) -> dict:
     """
     results: dict = {}
     misses: list = []
-    for pin in pins:
-        eco, name, version = pin
-        hit = await _get(f"sqg:osv:{eco}:{name}:{version}")
+    keys = [f"sqg:osv:{eco}:{name}:{version}" for eco, name, version in pins]
+    for pin, hit in zip(pins, await _mget(keys)):
         if hit is not None:
             try:
                 results[pin] = json.loads(hit)
@@ -128,11 +186,15 @@ async def cached_osv_batch(pins: list, client: httpx.AsyncClient) -> dict:
 
     if misses:
         fetched = await _query_osv_batch(misses, client)
+        to_cache: list[tuple[str, str]] = []
         for pin, vulns in fetched.items():
             results[pin] = vulns
             if vulns is not None:  # [] (clean) is a real answer worth caching; None isn't
                 eco, name, version = pin
-                await _set(f"sqg:osv:{eco}:{name}:{version}", json.dumps(vulns))
+                to_cache.append(
+                    (f"sqg:osv:{eco}:{name}:{version}", json.dumps(vulns))
+                )
+        await _mset(to_cache)
     return results
 
 

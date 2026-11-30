@@ -74,6 +74,24 @@ class Settings(BaseSettings):
     api_key: str = ""
     rate_limit_per_minute: int = 60
 
+    # Scan budgets. There is deliberately no fixed file-count or total-byte cap:
+    # SCAN_MEMORY_BUDGET_MB=0 derives the ceiling from available RAM (40%, floor
+    # 512 MB), so a repository is read in full whenever the machine can hold its
+    # text. The per-file and lockfile caps stay because a single 500 MB source file
+    # is pathological, not source. Every value is an env override; see .env.example.
+    scan_memory_budget_mb: int = 0
+    scan_file_max_bytes: int = 1 * 1024 * 1024
+    scan_lockfile_max_bytes: int = 8 * 1024 * 1024
+    scan_clone_timeout_s: int = 300
+    # 0 = derive from ingested size (90s base + 20ms per file). A positive value is
+    # an explicit ceiling for operators who need one.
+    scan_rule_timeout_s: float = 0.0
+    scan_ast_cache_entries: int = 256
+    scan_ast_cache_bytes: int = 64 * 1024 * 1024
+    # Where the API spools an uploaded zip and the worker reads it. Empty = the OS
+    # temp dir (same host for local runs); compose mounts a shared named volume.
+    upload_dir: str = ""
+
     class Config:
         env_file = str(_ENV_FILE)
         case_sensitive = False

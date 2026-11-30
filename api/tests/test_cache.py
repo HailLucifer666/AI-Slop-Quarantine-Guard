@@ -12,12 +12,44 @@ class FakeRedis:
 
     def __init__(self):
         self.store: dict[str, str] = {}
+        self.get_calls = 0
+        self.mget_calls = 0
 
     async def get(self, key):
+        self.get_calls += 1
         return self.store.get(key)
+
+    async def mget(self, keys):
+        self.mget_calls += 1
+        return [self.store.get(key) for key in keys]
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
+
+    def pipeline(self, transaction=False):
+        return _FakePipeline(self)
+
+
+class _FakePipeline:
+    def __init__(self, redis: FakeRedis):
+        self._redis = redis
+        self._ops: list[tuple[str, str]] = []
+
+    def set(self, key, value, ex=None):
+        self._ops.append((key, value))
+
+    async def execute(self):
+        for key, value in self._ops:
+            self._redis.store[key] = value
+        self._ops.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_cache_circuit():
+    """The outage circuit is process-wide by design; tests must not inherit it."""
+    cache._cache_down_until = 0.0
+    yield
+    cache._cache_down_until = 0.0
 
 
 @pytest.fixture
@@ -169,3 +201,50 @@ async def test_created_cache_key_normalizes_pypi_names(fake_redis, monkeypatch):
     # second spelling hits the same entry (the producer seeing 'bleak' rather than
     # 'Bleak' is the normalization itself doing its job).
     assert calls == ["bleak"]
+
+
+@pytest.mark.asyncio
+async def test_a_down_redis_costs_one_wait_then_the_circuit_opens(monkeypatch):
+    """Scan #40 regression: a down Redis cost a socket timeout PER CACHE CALL.
+    Two thousand OSV pins took over an hour while the analyses were healthy."""
+    calls = {"n": 0}
+
+    class BrokenRedis:
+        async def get(self, key):
+            calls["n"] += 1
+            raise ConnectionError("redis down")
+
+    monkeypatch.setattr(cache, "get_redis", lambda: BrokenRedis())
+
+    assert await cache._get("k") is None
+    assert await cache._get("k") is None
+    assert calls["n"] == 1  # second call short-circuits; it does not wait again
+
+
+@pytest.mark.asyncio
+async def test_the_circuit_retries_after_its_window(monkeypatch):
+    import time
+
+    class WorkingRedis:
+        async def get(self, key):
+            return "value"
+
+    cache._cache_down_until = time.monotonic() - 1
+    monkeypatch.setattr(cache, "get_redis", lambda: WorkingRedis())
+    assert await cache._get("k") == "value"
+
+
+@pytest.mark.asyncio
+async def test_osv_batch_reads_the_cache_in_one_mget(fake_redis, monkeypatch):
+    """2,000 pins must be one MGET, not 2,000 sequential GETs."""
+    async def fake_batch(pins, client):
+        return {p: [] for p in pins}
+
+    monkeypatch.setattr(cache, "_query_osv_batch", fake_batch)
+    pins = [("npm", f"pkg{i}", "1.0.0") for i in range(200)]
+
+    result = await cache.cached_osv_batch(pins, None)
+
+    assert len(result) == 200
+    assert fake_redis.mget_calls == 1
+    assert fake_redis.get_calls == 0  # no per-pin round trips

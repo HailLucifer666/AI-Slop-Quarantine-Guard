@@ -17,6 +17,8 @@ Key guarantees:
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
+from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set
 
@@ -380,10 +382,54 @@ class FileAst:
         return out
 
 
+class BoundedAstCache(MutableMapping[str, Optional[FileAst]]):
+    """LRU cache for parsed trees, bounded by entry count AND source bytes.
+
+    SQG002/SQG003/SQG006 share this cache so each file parses once. Left unbounded it
+    retained every tree for the whole scan — hundreds of MB on a large repository,
+    which is the difference between "large repo" and "out of memory". Eviction only
+    costs a re-parse; correctness never depends on a hit.
+    """
+
+    def __init__(self, max_entries: int = 256, max_bytes: int = 64 * 1024 * 1024):
+        self._data: "OrderedDict[str, tuple[Optional[FileAst], int]]" = OrderedDict()
+        self._bytes = 0
+        self._max_entries = max(1, max_entries)
+        self._max_bytes = max(1, max_bytes)
+
+    def __getitem__(self, key: str) -> Optional[FileAst]:
+        value, _size = self._data[key]
+        self._data.move_to_end(key)
+        return value
+
+    def __setitem__(self, key: str, value: Optional[FileAst]) -> None:
+        size = len(value.source_bytes) if value is not None else 0
+        if key in self._data:
+            self._bytes -= self._data[key][1]
+        self._data[key] = (value, size)
+        self._data.move_to_end(key)
+        self._bytes += size
+        while self._data and (
+            len(self._data) > self._max_entries or self._bytes > self._max_bytes
+        ):
+            _, (_, evicted_size) = self._data.popitem(last=False)
+            self._bytes -= evicted_size
+
+    def __delitem__(self, key: str) -> None:
+        _, size = self._data.pop(key)
+        self._bytes -= size
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
 def parse_file_ast(
     path: str,
     source: str,
-    ast_cache: Optional[Dict[str, Optional[FileAst]]] = None,
+    ast_cache: Optional[MutableMapping[str, Optional[FileAst]]] = None,
 ) -> Optional[FileAst]:
     """Parse ``source`` for ``path`` via Tree-sitter, using ``ast_cache`` if provided."""
     if ast_cache is not None and path in ast_cache:

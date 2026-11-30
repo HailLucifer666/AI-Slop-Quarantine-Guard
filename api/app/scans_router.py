@@ -27,7 +27,7 @@ from fastapi.responses import StreamingResponse
 
 from app.api_security import rate_limit, require_api_key
 from app.config import settings
-from app.ingest import IngestError, validate_clone_url
+from app.ingest import IngestError, upload_directory, validate_clone_url
 from app.queue import enqueue_scan
 from app.store import count_scans, create_scan, fail_scan, get_scan, list_scans, summarize_scans
 
@@ -117,33 +117,32 @@ async def _start_zip_scan(request: Request) -> dict:
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
         raise HTTPException(status_code=400, detail="multipart upload requires a 'file' field")
-    chunks: list[bytes] = []
+
+    # Stream straight to the shared spool instead of building a second in-memory copy
+    # of the archive. The worker reads this exact path and is confined to this dir.
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="slopupload-", suffix=".zip", dir=upload_directory()
+    )
     total_bytes = 0
-    while True:
-        chunk = await upload.read(65536)
-        if not chunk:
-            break
-        total_bytes += len(chunk)
-        if total_bytes > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="uploaded file too large")
-        chunks.append(chunk)
-    data = b"".join(chunks)
-    if not data:
-        raise HTTPException(status_code=400, detail="uploaded file is empty")
-
-    # Spool the bytes to a temp file and enqueue its path — the worker reads and
-    # deletes it. (Shared-disk assumption for now; object storage in Phase 5.)
-    fd, tmp_path = tempfile.mkstemp(prefix="slopupload-", suffix=".zip")
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-
-    filename = getattr(upload, "filename", None) or "upload.zip"
     try:
+        with os.fdopen(fd, "wb") as fh:
+            while True:
+                chunk = await upload.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="uploaded file too large")
+                fh.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="uploaded file is empty")
+
+        filename = getattr(upload, "filename", None) or "upload.zip"
         scan_id = await create_scan("zip", filename)
         # Marks the row failed on a queue outage, so it can't linger as a phantom.
         await _enqueue_or_fail(scan_id, "zip", tmp_path)
     except Exception:
-        # Don't leak the spooled upload if the DB insert or Redis enqueue fails.
+        # Don't leak the spooled upload if the read, DB insert or Redis enqueue fails.
         os.unlink(tmp_path)
         raise
     return {"scan_id": scan_id}
