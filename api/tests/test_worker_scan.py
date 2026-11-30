@@ -78,6 +78,10 @@ async def test_scan_job_readme_records_clean_only_for_applicable_checks(scan_sto
     assert row["coverage"]["rules_applicable"] == 2
     assert row["coverage"]["rules_not_applicable"] == 6
     assert row["coverage"]["rules_incomplete"] == 0
+    # The read/total pair is exposed at the top level, not only inside analytics.
+    assert row["files_total"] == 1
+    assert row["files_read"] == 1
+    assert row["unexamined_files"] == 0
 
 
 @pytest.mark.asyncio

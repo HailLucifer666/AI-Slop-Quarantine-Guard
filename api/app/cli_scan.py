@@ -65,8 +65,11 @@ def _print_report(path: str, result: dict, sha: Optional[str], digest: str) -> N
     print("=" * 78)
     print(f"SCANNED  {path}")
     print(f"commit   {sha or '(not a git repository)'}")
-    print(f"content  sha256:{digest[:16]}…   files={analytics['files_scanned']} "
-          f"skipped={analytics['files_skipped']}   {result['duration_ms']}ms")
+    print(f"content  sha256:{digest[:16]}…   files={analytics.get('files_read', analytics['files_scanned'])}"
+          f"/{analytics.get('files_total', analytics['files_scanned'])} "
+          f"unexamined={analytics.get('unexamined_files', 0)} "
+          f"skipped={analytics['files_skipped']}"
+          f"{' TRUNCATED' if analytics.get('truncated') else ''}   {result['duration_ms']}ms")
     print("=" * 78)
 
     print()
@@ -82,11 +85,12 @@ def _print_report(path: str, result: dict, sha: Optional[str], digest: str) -> N
             print(f"{'':<25}  {rule['detail']}")
 
     print()
+    applicable = coverage.get("rules_applicable", coverage["rules_total"])
     if coverage["fully_covered"]:
-        print(f"All {coverage['rules_total']} checks ran.")
+        print(f"All {applicable} applicable checks ran.")
     else:
         print(
-            f"{coverage['rules_ran']} of {coverage['rules_total']} checks ran. "
+            f"{coverage['rules_ran']} of {applicable} applicable checks ran. "
             f"{coverage['rules_incomplete']} did not — whatever those would catch is "
             "UNKNOWN here, not absent."
         )

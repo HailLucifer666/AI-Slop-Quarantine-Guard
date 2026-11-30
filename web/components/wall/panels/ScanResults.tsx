@@ -67,14 +67,17 @@ export function ScanResults({ scan }: { scan: ScanDetail }) {
     { label: "High", value: a?.by_confidence?.HIGH ?? 0, color: "var(--sev-high)" },
     { label: "Medium", value: a?.by_confidence?.MEDIUM ?? 0, color: "var(--sev-medium)" },
   ]
-  const totalFiles = (a?.files_scanned ?? 0) + (a?.files_skipped ?? 0)
+  const filesRead = a?.files_read ?? a?.files_scanned ?? 0
+  // The eligible universe, not "what we happened to read": a scan that read 43 of
+  // 15,703 files must not render 43/43 = 100%.
+  const totalFiles = a?.files_total ?? ((a?.files_scanned ?? 0) + (a?.files_skipped ?? 0))
 
   const TILES = a
     ? [
         { label: "Findings", value: a.total_findings, color: "var(--text)" },
         { label: "Block-eligible", value: a.block_eligible, color: a.block_eligible > 0 ? "var(--sev-certain)" : "var(--sev-clean)" },
         { label: "Advisory", value: advisory, color: "var(--sev-medium)" },
-        { label: "Files scanned", value: a.files_scanned, color: "var(--text)" },
+        { label: "Files examined", value: filesRead, color: "var(--text)" },
       ]
     : []
 
@@ -121,7 +124,13 @@ export function ScanResults({ scan }: { scan: ScanDetail }) {
         <div className="grid grid-cols-1 justify-items-center gap-6 sm:grid-cols-3">
           <Donut title="By check" segments={ruleSegments} centerSub="findings" />
           <Donut title="By severity" segments={sevSegments} centerSub="findings" />
-          <RingGauge title="File coverage" value={a.files_scanned} max={totalFiles} color="var(--accent-cyan)" centerSub={`of ${formatNumber(totalFiles)}`} />
+          {totalFiles > 0 ? (
+            <RingGauge title="File coverage" value={filesRead} max={totalFiles} color="var(--accent-cyan)" centerSub={`of ${formatNumber(totalFiles)}`} />
+          ) : (
+            <div className="flex min-h-[120px] items-center justify-center rounded-lg p-4 text-center text-sm" style={{ color: "var(--text-faint)", border: "1px solid var(--line)" }}>
+              No eligible files were read in this scan.
+            </div>
+          )}
         </div>
       )}
 
@@ -161,6 +170,20 @@ export function ScanResults({ scan }: { scan: ScanDetail }) {
             {a?.files_suppressed} director{(a?.files_suppressed ?? 0) === 1 ? "y was" : "ies were"} excluded by this
             repository&apos;s own ignore rules and {(a?.files_suppressed ?? 0) === 1 ? "was" : "were"} not examined.
             A repository can&apos;t be reported as clean while part of it went unread.
+          </span>
+        </div>
+      )}
+
+      {/* The total that matters: files nobody read. The banners above explain causes
+          (caps, repository ignore rules); this is the count, and it is what the ring
+          and every clean claim are computed against. */}
+      {(a?.unexamined_files ?? 0) > 0 && (
+        <div className="flex items-start gap-2 rounded-md p-3 text-sm" style={{ color: "var(--text-muted)", background: "rgba(255,200,61,0.06)", border: "1px solid rgba(255,200,61,0.2)" }}>
+          <FileWarning className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--sev-medium)" }} aria-hidden />
+          <span>
+            {formatNumber(a?.unexamined_files ?? 0)} eligible file(s) were not read
+            {a?.truncated ? " — the memory budget was reached" : ""}. Coverage and the
+            clean verdict account for every one of them.
           </span>
         </div>
       )}

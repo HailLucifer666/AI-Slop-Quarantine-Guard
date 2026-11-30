@@ -162,6 +162,14 @@ export interface Analytics {
    * went unread, is inconclusive, not clean. */
   clean: boolean
   fully_covered: boolean
+  /** Eligible files the ingest could examine (read + unexamined). The honest
+   * denominator: without it, a scan that read 43 of 15,703 files shows 43/43. */
+  files_total?: number
+  files_read?: number
+  unexamined_by_reason?: Record<string, number>
+  /** True when the memory budget stopped the read; results are explicitly partial. */
+  truncated?: boolean
+  budget_bytes?: number
   rules_ran: number
   rules_total: number
   rules_applicable?: number
@@ -190,6 +198,12 @@ export interface ScanSummary {
   status: ScanStatus
   files_scanned: number
   files_skipped: number
+  /** Present on scans recorded after the inventory work: the eligible universe and
+   * the true unexamined file count. Optional for historical rows. */
+  files_total?: number
+  files_read?: number
+  unexamined_files?: number
+  truncated?: boolean
   duration_ms: number | null
   error: string | null
   analytics: Analytics | null
@@ -230,7 +244,8 @@ export interface ScanListPage {
 /** GET /api/scans/summary — cross-scan rollup for the dashboard overview. */
 export interface ScansSummary {
   scanned_in_range: number
-  clean_pass_rate: number
+  /** null when no scans completed in range — "no data", never 100%. */
+  clean_pass_rate: number | null
   /** How many of those scans had at least one check that couldn't finish — the caveat
    * that belongs next to any pass rate. */
   scans_with_incomplete_coverage: number
