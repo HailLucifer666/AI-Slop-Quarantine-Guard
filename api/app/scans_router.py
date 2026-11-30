@@ -118,10 +118,32 @@ async def _start_local_scan(body: dict) -> dict:
     return {"scan_id": scan_id}
 
 
+def _capped_receive(receive, cap: int):
+    """Wrap an ASGI ``receive`` so the cap binds *during* multipart parsing.
+
+    A Content-Length pre-check cannot see a chunked upload, which sends no length at
+    all. And counting the file afterwards is a post-mortem: request.form() pulls the
+    entire body through receive() first, spooling a file part to disk with no ceiling
+    of its own (measured 2026-11-30: a 4.2 KB body against a 64-byte cap was consumed
+    in full before the streaming count raised). Enforcing at the transport is the only
+    place that stops the allocation instead of reporting it.
+    """
+    total = 0
+
+    async def wrapped():
+        nonlocal total
+        message = await receive()
+        if message.get("type") == "http.request":
+            total += len(message.get("body", b""))
+            if total > cap:
+                raise HTTPException(status_code=413, detail="uploaded file too large")
+        return message
+
+    return wrapped
+
+
 async def _start_zip_scan(request: Request) -> dict:
-    # Reject an oversized body before Starlette parses the multipart form. Without
-    # this, `request.form()` buffers the whole request before the streaming cap below
-    # can see a single byte.
+    # Cheap rejection first: a declared length over the cap never needs a byte read.
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -130,7 +152,13 @@ async def _start_zip_scan(request: Request) -> dict:
         except ValueError:
             pass
 
-    form = await request.form()
+    # The enforcement, for everything the declared length cannot cover (chunked
+    # bodies, or a body that lies about its length).
+    capped = Request(
+        request.scope,
+        _capped_receive(request.receive, MAX_UPLOAD_BYTES + MULTIPART_ENVELOPE_SLACK_BYTES),
+    )
+    form = await capped.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
         raise HTTPException(status_code=400, detail="multipart upload requires a 'file' field")

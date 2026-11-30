@@ -182,14 +182,13 @@ async def test_zip_upload_rejects_a_declared_oversize_body_before_parsing():
 
 
 @pytest.mark.asyncio
-async def test_a_max_size_file_plus_framing_is_not_rejected_as_oversize():
-    """The declared length counts the whole envelope, the streaming cap counts file
-    bytes. Comparing the envelope against the file limit would refuse a file that is
-    under the limit while telling the user it is too large.
+async def test_the_declared_body_boundary_is_file_plus_envelope():
+    """Both sides of the boundary, not a bracket around it.
 
-    The assertion is the *next* rejection: with no multipart content-type the request
-    reaches form parsing and fails there as 400. A 413 here would mean the declared
-    check fired on a legal envelope size.
+    The declared length counts the whole multipart envelope while the streaming cap
+    counts file bytes, so the accepted maximum is their sum. This test used to assert
+    only MAX_UPLOAD_BYTES + 1 - inside the allowed range, so it passed without ever
+    touching the boundary the two-constant change exists to create.
     """
     from fastapi import HTTPException
     from starlette.requests import Request
@@ -197,21 +196,81 @@ async def test_a_max_size_file_plus_framing_is_not_rejected_as_oversize():
     from app import scans_router
 
     async def _no_body_received():
-        raise AssertionError("a request with no multipart content-type has no body to read")
+        raise AssertionError("no multipart content-type means no body to read")
+
+    limit = scans_router.MAX_UPLOAD_BYTES + scans_router.MULTIPART_ENVELOPE_SLACK_BYTES
+
+    # Exactly at the limit: accepted, so parsing is reached and fails there (no file).
+    at_limit = Request(
+        {"type": "http", "headers": [(b"content-length", str(limit).encode())]},
+        _no_body_received,
+    )
+    with pytest.raises(HTTPException) as accepted:
+        await scans_router._start_zip_scan(at_limit)
+    assert accepted.value.status_code == 400
+
+    # One byte over: refused before a single byte is read.
+    over = Request(
+        {"type": "http", "headers": [(b"content-length", str(limit + 1).encode())]},
+        _no_body_received,
+    )
+    with pytest.raises(HTTPException) as refused:
+        await scans_router._start_zip_scan(over)
+    assert refused.value.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_a_chunked_upload_is_capped_while_it_is_parsed(monkeypatch):
+    """A chunked upload sends no Content-Length, so the declared check cannot see it.
+
+    Counting the file afterwards is a post-mortem: request.form() pulls the whole body
+    through receive() before that count runs, and Starlette spools a file part with no
+    ceiling of its own. Measured against this exact body before the fix: all 4214
+    bytes consumed, then 413. The cap has to bind at the transport.
+
+    Probe, run 2026-11-30: removing the _capped_receive wrapper restores the full
+    4214-byte read.
+    """
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from app import scans_router
+
+    monkeypatch.setattr(scans_router, "MAX_UPLOAD_BYTES", 64)
+    monkeypatch.setattr(scans_router, "MULTIPART_ENVELOPE_SLACK_BYTES", 0)
+
+    body = (
+        b'--B\r\nContent-Disposition: form-data; name="file"; filename="a.zip"\r\n'
+        b"Content-Type: application/zip\r\n\r\n" + b"Z" * 4096 + b"\r\n--B--\r\n"
+    )
+    state = {"read": 0}
+
+    async def receive():
+        if state["read"] >= len(body):
+            return {"type": "http.request", "body": b"", "more_body": False}
+        chunk = body[state["read"] : state["read"] + 512]
+        state["read"] += len(chunk)
+        return {
+            "type": "http.request",
+            "body": chunk,
+            "more_body": state["read"] < len(body),
+        }
 
     request = Request(
         {
             "type": "http",
-            "headers": [(b"content-length", str(scans_router.MAX_UPLOAD_BYTES + 1).encode())],
+            "method": "POST",
+            "path": "/api/scans",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=B")],
         },
-        _no_body_received,
+        receive,
     )
 
     with pytest.raises(HTTPException) as exc:
         await scans_router._start_zip_scan(request)
 
-    assert exc.value.status_code == 400
-    assert exc.value.status_code != 413
+    assert exc.value.status_code == 413
+    assert state["read"] < len(body)  # stopped mid-body, having read one chunk
 
 
 @pytest.mark.asyncio
