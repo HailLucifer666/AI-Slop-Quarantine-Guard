@@ -324,6 +324,14 @@ def _row_to_dict(scan: Scan, *, include_findings: bool = False) -> dict:
         "status": scan.status,
         "files_scanned": scan.files_scanned,
         "files_skipped": scan.files_skipped,
+        # The honest denominator. files_scanned is what was read; files_total is the
+        # eligible universe, so a client can say "43 of 15,703" instead of 43 of 43.
+        "files_total": (analytics or {}).get("files_total", scan.files_scanned),
+        "files_read": (analytics or {}).get("files_read", scan.files_scanned),
+        "unexamined_files": (analytics or {}).get("unexamined_files", 0),
+        "unexamined_by_reason": (analytics or {}).get("unexamined_by_reason", {}),
+        "truncated": bool((analytics or {}).get("truncated", False)),
+        "budget_bytes": (analytics or {}).get("budget_bytes", 0),
         "duration_ms": scan.duration_ms,
         "error": scan.error,
         "analytics": analytics,
@@ -433,7 +441,12 @@ async def summarize_scans(since: Optional[datetime] = None) -> dict:
         # contradictory CLEAN JSON is normalized above and cannot enter the numerator.
         if a.get("clean") and is_coverage_conclusive(coverage):
             clean_count += 1
-        if a.get("rules_incomplete") or a.get("legacy_unverified"):
+        if (
+            a.get("rules_incomplete")
+            or a.get("unexamined_files")
+            or a.get("truncated")
+            or a.get("legacy_unverified")
+        ):
             incomplete_count += 1
         for rule_id, n in a.get("by_rule", {}).items():
             by_rule[rule_id] = by_rule.get(rule_id, 0) + n
@@ -444,7 +457,8 @@ async def summarize_scans(since: Optional[datetime] = None) -> dict:
     top_files = sorted(by_file.items(), key=lambda kv: kv[1], reverse=True)[:10]
     return {
         "scanned_in_range": completed,
-        "clean_pass_rate": round(clean_count / completed * 100) if completed else 100,
+        # No completed scans is "no data", not a 100% pass rate.
+        "clean_pass_rate": round(clean_count / completed * 100) if completed else None,
         # How many of those scans had at least one check that couldn't finish — the
         # caveat that belongs next to any pass rate.
         "scans_with_incomplete_coverage": incomplete_count,

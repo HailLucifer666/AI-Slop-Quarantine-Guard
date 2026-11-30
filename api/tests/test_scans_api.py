@@ -233,7 +233,7 @@ async def test_scans_summary_range_rollup(api):
     body = resp.json()
     assert body == {
         "scanned_in_range": 0,
-        "clean_pass_rate": 100,
+        "clean_pass_rate": None,
         "scans_with_incomplete_coverage": 0,
         "certain_total": 0,
         "findings_total": 0,

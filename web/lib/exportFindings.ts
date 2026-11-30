@@ -14,12 +14,18 @@ export function buildFixPrompt(scan: ScanDetail): string {
   const total = scan.findings.length
   const blockEligible = scan.findings.filter((f) => f.block_eligible).length
   const advisory = total - blockEligible
-  const filesScanned = scan.analytics?.files_scanned ?? scan.files_scanned
+  const filesRead = scan.analytics?.files_read ?? scan.files_read ?? scan.files_scanned
+  const filesTotal = scan.analytics?.files_total ?? scan.files_total ?? filesRead
+  const unexamined = scan.analytics?.unexamined_files ?? scan.unexamined_files ?? 0
+  const truncated = scan.analytics?.truncated ?? scan.truncated ?? false
   const skipped = scan.files_skipped > 0 ? ` · ${scan.files_skipped} file(s) skipped (not analyzed — some findings may be missing)` : ""
   // An exported report that omits what went unread is the same lie as an on-screen one.
   const suppressedCount = scan.analytics?.files_suppressed ?? 0
   const suppressed = suppressedCount > 0
     ? ` · ${suppressedCount} director${suppressedCount === 1 ? "y" : "ies"} excluded by the repository's own ignore rules (not examined)`
+    : ""
+  const coverageGap = unexamined > 0
+    ? ` · ${unexamined} eligible file(s) NOT read${truncated ? " (memory budget reached)" : ""}`
     : ""
 
   const shaPart = scan.resolved_sha ? ` · commit ${scan.resolved_sha.slice(0, 10)}` : ""
@@ -27,7 +33,7 @@ export function buildFixPrompt(scan: ScanDetail): string {
   const rulesPart = rulesVer ? ` · rules v${rulesVer}` : ""
   const out: string[] = []
   out.push(`# Code-scan findings — ${shortRef(scan.ref)} (scan #${scan.id}${shaPart}${rulesPart})`)
-  out.push(`${total} finding${total === 1 ? "" : "s"} · ${blockEligible} block-eligible (provable) · ${advisory} advisory · ${filesScanned} files scanned${skipped}${suppressed}`)
+  out.push(`${total} finding${total === 1 ? "" : "s"} · ${blockEligible} block-eligible (provable) · ${advisory} advisory · ${filesRead} of ${filesTotal} files examined${coverageGap}${skipped}${suppressed}`)
   out.push("")
   out.push(
     "Fix each issue below with the smallest change that resolves it; if you can't fix one, say why. " +
