@@ -152,6 +152,69 @@ async def test_unknown_source_400(api):
 
 
 @pytest.mark.asyncio
+async def test_zip_upload_rejects_a_declared_oversize_body_before_parsing():
+    """request.form() buffers the whole multipart body; the cap must run first."""
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from app import scans_router
+
+    async def receive():
+        raise AssertionError("the form must not be parsed past the declared cap")
+
+    oversize = (
+        scans_router.MAX_UPLOAD_BYTES
+        + scans_router.MULTIPART_ENVELOPE_SLACK_BYTES
+        + 1
+    )
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"content-length", str(oversize).encode())],
+        },
+        receive,
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await scans_router._start_zip_scan(request)
+
+    assert exc.value.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_a_max_size_file_plus_framing_is_not_rejected_as_oversize():
+    """The declared length counts the whole envelope, the streaming cap counts file
+    bytes. Comparing the envelope against the file limit would refuse a file that is
+    under the limit while telling the user it is too large.
+
+    The assertion is the *next* rejection: with no multipart content-type the request
+    reaches form parsing and fails there as 400. A 413 here would mean the declared
+    check fired on a legal envelope size.
+    """
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from app import scans_router
+
+    async def _no_body_received():
+        raise AssertionError("a request with no multipart content-type has no body to read")
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"content-length", str(scans_router.MAX_UPLOAD_BYTES + 1).encode())],
+        },
+        _no_body_received,
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await scans_router._start_zip_scan(request)
+
+    assert exc.value.status_code == 400
+    assert exc.value.status_code != 413
+
+
+@pytest.mark.asyncio
 async def test_get_missing_scan_404(api):
     client, _ = api
     resp = await client.get("/api/scans/999999")

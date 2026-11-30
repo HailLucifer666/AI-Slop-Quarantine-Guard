@@ -43,6 +43,12 @@ router = APIRouter(prefix="/api/scans", tags=["scans"])
 # live in ingest.read_zip; this just stops an oversized request body up front.
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
+# The declared Content-Length counts the whole multipart envelope, not just the file:
+# boundary lines and part headers ride along. Comparing that number against a
+# file-size limit would reject a file just under the cap while reporting "uploaded
+# file too large", so the envelope gets its own allowance.
+MULTIPART_ENVELOPE_SLACK_BYTES = 1024 * 1024  # 1 MiB
+
 
 @router.post("", status_code=202, dependencies=[Depends(require_api_key), Depends(rate_limit)])
 async def start_scan(request: Request):
@@ -113,6 +119,17 @@ async def _start_local_scan(body: dict) -> dict:
 
 
 async def _start_zip_scan(request: Request) -> dict:
+    # Reject an oversized body before Starlette parses the multipart form. Without
+    # this, `request.form()` buffers the whole request before the streaming cap below
+    # can see a single byte.
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_UPLOAD_BYTES + MULTIPART_ENVELOPE_SLACK_BYTES:
+                raise HTTPException(status_code=413, detail="uploaded file too large")
+        except ValueError:
+            pass
+
     form = await request.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
