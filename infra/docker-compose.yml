@@ -10,7 +10,11 @@ services:
       POSTGRES_PASSWORD: password
       POSTGRES_DB: app
     ports:
-      - "5432:5432"
+      # Loopback only, same rule as Redis below. POSTGRES_PASSWORD is the literal
+      # "password", so publishing 5432 on every interface is an open database on the
+      # LAN. api and worker reach it by service name over the compose network; the only
+      # host consumer is a psql shell on this machine.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
@@ -29,7 +33,12 @@ services:
     restart: unless-stopped
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
-      - "8000:8000"
+      # Loopback only. API_KEY is unset in this profile, so require_api_key is a no-op
+      # and every route - including POST /api/scans, which starts clone jobs - is open
+      # to whoever can reach the port. The browser is configured for
+      # http://localhost:8000 (web's NEXT_PUBLIC_API_URL below), so loopback covers the
+      # shipped configuration. LAN exposure needs API_KEY set and a deliberate choice.
+      - "127.0.0.1:8000:8000"
     environment:
       DATABASE_URL: postgresql+asyncpg://app:password@postgres:5432/app
       REDIS_URL: redis://redis:6379
@@ -75,7 +84,10 @@ services:
         # service name.
         NEXT_PUBLIC_API_URL: http://localhost:8000
     ports:
-      - "3000:3000"
+      # Loopback only, for consistency with api and the two data services: the
+      # dashboard is opened on this machine. Serving it to another device (a wall
+      # display) is a deliberate change - publish it then, and set API_KEY first.
+      - "127.0.0.1:3000:3000"
     depends_on:
       - api
 
