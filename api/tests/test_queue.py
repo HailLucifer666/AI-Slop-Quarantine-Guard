@@ -172,3 +172,28 @@ async def test_recover_orphaned_jobs_across_both_queues(fake_redis):
 @pytest.mark.asyncio
 async def test_recover_orphaned_jobs_is_noop_when_nothing_pending(fake_redis):
     assert await recover_orphaned_jobs() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failed_claim_release_is_logged(monkeypatch, caplog):
+    """Releasing the claim is the last chance to save a delivery.
+
+    When it fails, the dedupe key survives its whole TTL and every GitHub retry inside
+    that window is answered "duplicate" for a job that exists nowhere - a PR silently
+    never analysed. That must not be a bare `pass`: the caller's comment even claimed
+    the helper logged it.
+
+    Probe, run 2026-11-30: restoring `pass` in the except makes this test fail.
+    """
+
+    class _DeadRedis:
+        def delete(self, *_args, **_kwargs):
+            raise ConnectionError("redis gone")
+
+    monkeypatch.setattr(queue, "get_redis", lambda: _DeadRedis())
+
+    with caplog.at_level("WARNING"):
+        await queue.release_delivery("guid-unreachable")
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "could not release dedupe claim for delivery guid-unreachable" in messages

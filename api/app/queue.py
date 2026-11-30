@@ -10,11 +10,14 @@ RedisUnavailable contract in worker.py).
 import asyncio
 import collections.abc
 import json
+import logging
 from typing import Any
 
 import redis.asyncio as aioredis
 
 from app.config import settings
+
+logger = logging.getLogger("queue")
 
 
 async def _await_result(value: Any) -> Any:
@@ -111,7 +114,16 @@ async def release_delivery(delivery_guid: str) -> None:
     try:
         await get_redis().delete(f"{DEDUPE_KEY_PREFIX}{delivery_guid}")
     except Exception:  # noqa: BLE001 — nothing better to do; the caller is already failing
-        pass
+        # From here the claim survives its whole TTL, so every GitHub retry inside that
+        # window is answered "duplicate" for a job that exists nowhere: a silently
+        # dropped PR. A bare `pass` made the one failure this helper exists for
+        # invisible, and the caller's comment claimed it was logged.
+        logger.warning(
+            "could not release dedupe claim for delivery %s — retries will be answered "
+            "'duplicate' until the key expires",
+            delivery_guid,
+            exc_info=True,
+        )
 
 
 async def enqueue_webhook_delivery(delivery_guid: str, event: str, payload: dict) -> None:
