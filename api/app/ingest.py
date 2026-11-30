@@ -122,7 +122,12 @@ def _available_memory_bytes() -> Optional[int]:
 
             status = _MemoryStatusEx()
             status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            # getattr, not ctypes.windll: the Linux mypy stubs do not define windll,
+            # and a platform-specific ignore would be "unused" on the Windows run.
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
+            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
                 return int(status.ullAvailPhys)
         except (OSError, AttributeError, ValueError):
             return None
