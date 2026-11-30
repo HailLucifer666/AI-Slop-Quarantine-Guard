@@ -146,3 +146,26 @@ async def test_run_worker_calls_startup_recovery_before_any_poll(monkeypatch):
         await worker.run_worker()
 
     assert events == ["recovery", "poll"]
+
+
+def test_a_non_object_job_is_dropped_instead_of_crashing_the_loop():
+    """json.loads accepts `[]` and `42`; the old loop then called job.get and died."""
+    assert worker._decode_job("[]") is None
+    assert worker._decode_job("42") is None
+    assert worker._decode_job("{not json") is None
+    assert worker._decode_job('{"scan_id": 1}') == {"scan_id": 1}
+
+
+def test_a_non_utf8_job_is_dropped_too():
+    """Redis returns bytes, and a queue message need not be valid UTF-8.
+
+    json.loads raises UnicodeDecodeError there, which derives from ValueError on a
+    different branch than JSONDecodeError — so the first version of this guard,
+    catching only JSONDecodeError, still died on this input. Probe run 2026-11-30:
+    removing UnicodeDecodeError from the except tuple turns this test red.
+    """
+    assert worker._decode_job(b"\xff\xfe") is None
+    assert worker._decode_job(b'{"scan_id": "\xff"}') is None
+    assert worker._decode_job(None) is None  # not a str/bytes payload at all
+    # The bytes path must keep working for well-formed payloads.
+    assert worker._decode_job(b'{"scan_id": 2}') == {"scan_id": 2}

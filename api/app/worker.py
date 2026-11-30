@@ -550,6 +550,27 @@ async def _recover_startup_state() -> None:
                 failures = 0
 
 
+def _decode_job(raw: object) -> Optional[dict]:
+    """A queue job is data, not a trusted instruction: syntax AND shape must hold.
+
+    A JSON array/scalar used to parse cleanly and then crash the consumer loop on
+    the first ``job.get(...)`` — one malformed message took the worker down.
+
+    ``UnicodeDecodeError`` is caught explicitly because it is NOT a
+    ``JSONDecodeError`` (both derive from ``ValueError``, on separate branches).
+    Redis hands back ``bytes``, and nothing constrains a queue message to valid
+    UTF-8, so a single non-UTF-8 payload would otherwise escape this guard and
+    kill the loop — the exact failure the guard exists to prevent.
+    """
+    if not isinstance(raw, (str, bytes, bytearray)):
+        return None
+    try:
+        job = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return None
+    return job if isinstance(job, dict) else None
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -620,10 +641,9 @@ async def run_worker() -> None:
         consecutive_failures = 0
 
         try:
-            try:
-                job = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                logger.error("dropping malformed job: %r", raw)
+            job = _decode_job(raw)
+            if job is None:
+                logger.error("dropping malformed or non-object job: %r", raw)
                 continue
 
             if key == SCAN_QUEUE_KEY or job.get("kind") == "scan":
