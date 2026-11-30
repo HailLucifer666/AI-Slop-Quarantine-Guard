@@ -161,6 +161,12 @@ async def github_webhook(request: Request):
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="malformed JSON body")
 
+    # Validate the SHAPE here, on the side that can still answer with a status code.
+    # json.loads accepts any JSON value, so `"x"` or `42` used to be enqueued and then
+    # crash the worker on payload.get(...) - one delivery, one dead consumer.
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="webhook body must be a JSON object")
+
     # 3/4. Idempotency + enqueue. Two failure classes, two honest answers:
     #   - Redis is down → 503, GitHub retries later, the worker backs off and
     #     drains the queue once Redis returns (never a 500 traceback).

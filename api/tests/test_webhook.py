@@ -173,6 +173,17 @@ def test_malformed_json_does_not_consume_the_delivery_guid(client):
     assert "guid-bad" not in client.seen
 
 
+def test_a_json_scalar_body_is_rejected_before_it_is_queued(client):
+    """`"x"` and `42` are valid JSON, so they parsed and were enqueued - then the
+    worker called payload.get(...) on a string and died. Validate the shape where a
+    status code can still be returned to the sender."""
+    resp = _post(client, b'"x"', guid="guid-scalar")
+
+    assert resp.status_code == 400
+    assert client.enqueued == []
+    assert "guid-scalar" not in client.seen  # nothing claimed, so a retry is accepted
+
+
 def test_a_redis_outage_during_enqueue_also_releases_the_claim(client, monkeypatch):
     """The redis-specific branch returns 503 *and* must release the claim.
 

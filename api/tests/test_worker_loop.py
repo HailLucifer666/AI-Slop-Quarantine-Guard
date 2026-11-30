@@ -169,3 +169,92 @@ def test_a_non_utf8_job_is_dropped_too():
     assert worker._decode_job(None) is None  # not a str/bytes payload at all
     # The bytes path must keep working for well-formed payloads.
     assert worker._decode_job(b'{"scan_id": 2}') == {"scan_id": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_payload_is_not_an_object_is_dropped_not_executed(
+    monkeypatch, caplog
+):
+    """_decode_job validates the OUTER object only.
+
+    A delivery whose `payload` is the string "x" passed that check and then reached
+    `payload.get(...)`. Two obligations, proven by two probes: the message must be
+    dropped as malformed (not handed to the dispatcher), and the loop must survive it.
+    """
+    class StopLoop(Exception):
+        pass
+
+    bad = '{"event": "pull_request", "payload": "x"}'
+    polls = [(worker.WEBHOOK_QUEUE_KEY, "processing-key", bad)]
+
+    async def poll():
+        if polls:
+            return polls.pop(0)
+        raise StopLoop()
+
+    acked: list = []
+
+    async def ack(processing_key, raw):
+        acked.append(raw)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(worker, "_recover_startup_state", noop)
+    monkeypatch.setattr(worker, "touch_worker_heartbeat", noop)
+    monkeypatch.setattr(worker, "ping_redis", noop)
+    monkeypatch.setattr(worker, "_poll_for_job", poll)
+    monkeypatch.setattr(worker, "ack_job", ack)
+    monkeypatch.setattr(worker.asyncio, "sleep", noop)
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(StopLoop):
+            await worker.run_worker()
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    # Dropped at the shape check, not rescued later by the catch-all.
+    assert "payload is a str, not an object" in messages
+    # Acknowledged: absorbed without being replayed forever.
+    assert acked == [bad]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_inside_a_job_does_not_end_the_loop(monkeypatch):
+    """The catch-all around job dispatch is load-bearing.
+
+    This payload passes the shape check and fails deeper, inside _extract_pr, with a
+    TypeError that only a KeyError handler would miss. Before the catch-all that
+    escaped run_worker() and ended the consumer mid-queue.
+
+    Probe, run 2026-11-30: removing `except Exception` from the dispatch block fails
+    this test with TypeError escaping run_worker.
+    """
+    class StopLoop(Exception):
+        pass
+
+    bad = (
+        '{"event": "pull_request", "payload": {"action": "opened", '
+        '"repository": {"full_name": "o/r"}, "pull_request": null}}'
+    )
+    polls = [(worker.WEBHOOK_QUEUE_KEY, "processing-key", bad)]
+
+    async def poll():
+        if polls:
+            return polls.pop(0)
+        raise StopLoop()
+
+    async def ack(*_args, **_kwargs):
+        return None
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(worker, "_recover_startup_state", noop)
+    monkeypatch.setattr(worker, "touch_worker_heartbeat", noop)
+    monkeypatch.setattr(worker, "ping_redis", noop)
+    monkeypatch.setattr(worker, "_poll_for_job", poll)
+    monkeypatch.setattr(worker, "ack_job", ack)
+    monkeypatch.setattr(worker.asyncio, "sleep", noop)
+
+    with pytest.raises(StopLoop):
+        await worker.run_worker()

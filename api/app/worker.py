@@ -659,7 +659,21 @@ async def run_worker() -> None:
                 logger.info("skip event=%s delivery=%s", job.get("event"), job.get("delivery_guid"))
                 continue
 
-            payload = job.get("payload", {})
+            payload = job.get("payload")
+            if not isinstance(payload, dict):
+                # _decode_job validates the OUTER object. A delivery whose payload is
+                # a string passed that check and then raised AttributeError on the
+                # next line, inside a try that had only `finally` - so it escaped
+                # run_worker() and ended the process. The queue is attacker-influenced
+                # (see the compose comment on Redis), so one message cost every queued
+                # scan. Depth matters as much as shape.
+                logger.error(
+                    "dropping job whose payload is a %s, not an object: %r",
+                    type(payload).__name__,
+                    raw,
+                )
+                continue
+
             action = payload.get("action")
             if action not in RELEVANT_ACTIONS:
                 logger.info("skip pull_request action=%s", action)
@@ -675,6 +689,12 @@ async def run_worker() -> None:
                 await analyze_pr(repo, pr_number, head_sha, installation_id)
             except Exception:
                 logger.exception("analyze_pr failed for %s#%s", repo, pr_number)
+        except Exception:
+            # Last line of defence. Everything above assumes a job shape the producer
+            # may not have sent; a consumer loop must pay for that with one message,
+            # never with the process. The job is still acked by the `finally` below -
+            # it cannot be executed, and re-queueing it would spin.
+            logger.exception("unhandled error while processing job: %r", raw)
         finally:
             # Ack unconditionally: whatever branch handled (or dropped) the job
             # above, it's fully done now — never left in the processing list.
