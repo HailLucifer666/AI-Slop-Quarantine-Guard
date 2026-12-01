@@ -29,7 +29,7 @@ from sqlalchemy import func, select
 
 from app.db.models import Scan
 from app.db.session import async_session, engine
-from app.engines import availability
+from app.engines import engines_payload
 from app.queue import SCAN_QUEUE_KEY, _await_result, get_redis
 from app.store import STALE_LEASE_SECONDS, get_worker_heartbeat
 
@@ -120,7 +120,7 @@ async def health():
     worker = await _worker_status()
     # availability() shells out to every engine binary (up to 5 x 5s). Off the event
     # loop, or one hung binary stalls every other request this process is serving.
-    engines = await asyncio.to_thread(availability)
+    engines = await asyncio.to_thread(engines_payload)
 
     degraded = not (database["reachable"] and redis["reachable"] and worker["considered_alive"])
     return {

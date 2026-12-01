@@ -232,3 +232,35 @@ def rules_missing_an_engine(
         for rule in engine.rules:
             by_rule.setdefault(rule, []).append(engine.name)
     return by_rule
+
+
+def builtin_engines() -> Dict[str, str]:
+    """The engines that ALWAYS run, with the provenance a report needs.
+
+    The five probed binaries are optional and usually absent; the built-in rules are
+    what actually produced every finding in a default install. Naming them (and the
+    parser version the AST checks depend on) is what lets a reader reproduce a result
+    instead of guessing which engine was in play.
+    """
+    from app.analyzers.base import RULE_VERSION
+    from app.analyzers.ast_ctx import HAS_TREE_SITTER
+
+    versions: Dict[str, str] = {"sqg-core": RULE_VERSION}
+    if HAS_TREE_SITTER:
+        try:
+            from importlib.metadata import version as _pkg_version
+
+            versions["tree-sitter-language-pack"] = _pkg_version("tree-sitter-language-pack")
+        except Exception:  # noqa: BLE001 — provenance must never break /api/health
+            versions["tree-sitter-language-pack"] = "installed (version unknown)"
+    else:
+        versions["tree-sitter-language-pack"] = "not installed (regex fallback)"
+    versions["osv-api"] = "https://api.osv.dev/v1"
+    return versions
+
+
+def engines_payload() -> dict:
+    """The /api/health engines block: built-ins always, optional probes beside them."""
+    payload = availability()
+    payload["builtin"] = builtin_engines()
+    return payload

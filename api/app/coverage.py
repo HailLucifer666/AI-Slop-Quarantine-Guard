@@ -72,6 +72,13 @@ _LANGUAGE_BY_EXT: Dict[str, str] = {
     ".html": "HTML", ".css": "CSS", ".scss": "CSS", ".vue": "Vue", ".svelte": "Svelte",
 }
 
+# Markup and stylesheets are not "code languages this check failed to inspect": a
+# sink detector does not model CSS/XHTML any more than it models JSON, and counting
+# them as uninspected code marked EVERY web repository PARTIAL forever — which is how
+# `fully_covered: false` stops meaning "there is a blind spot". They are still
+# counted and disclosed, just never as a status-changing gap.
+NON_CODE_LANGUAGES = frozenset({"HTML", "CSS"})
+
 # Manifests/lockfiles for ecosystems the Guard cannot parse yet. Listing them lets a
 # scan say "found go.mod, cannot read it" instead of reporting nothing at all.
 #
@@ -366,7 +373,12 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
     if cap.languages:
         coverage.covered = _describe_languages(census, cap.languages)
         uncovered = {
-            lang: n for lang, n in census.language_files.items() if lang not in cap.languages
+            lang: n
+            for lang, n in census.language_files.items()
+            if lang not in cap.languages and lang not in NON_CODE_LANGUAGES
+        }
+        assets = {
+            lang: n for lang, n in census.language_files.items() if lang in NON_CODE_LANGUAGES
         }
         coverage.not_covered = [
             f"{lang} ({n} files)" for lang, n in sorted(uncovered.items(), key=lambda kv: -kv[1])
@@ -380,6 +392,11 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
         elif coverage.not_covered:
             coverage.status = PARTIAL
             coverage.detail = "other languages in this repository were not inspected by this check"
+        elif assets:
+            # Disclosed, not a gap: markup/stylesheet files hold no sink this check models.
+            coverage.detail = (
+                f"{sum(assets.values())} markup/stylesheet file(s) were outside this check's scope"
+            )
         return coverage
 
     if cap.ecosystems:
