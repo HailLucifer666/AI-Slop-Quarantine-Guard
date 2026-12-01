@@ -40,7 +40,7 @@ from app.coverage import (
     CAPABILITIES,
     ERRORED,
     NOT_RUN_DISABLED,
-    NOT_RUN_UNSUPPORTED,
+    NOT_APPLICABLE,
     TIMED_OUT,
     RuleCoverage,
     note_analyzer_issues,
@@ -49,11 +49,15 @@ from app.coverage import (
     summarize,
     take_census,
 )
+from app.analyzers.ast_ctx import BoundedAstCache
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
+from app.manifests import collect_workspace_names
 from app.gate import CONCLUSION, UNVERIFIED_DIFF_SUMMARY, GateInput, Verdict, conclusion_for
 from app.github_auth import get_installation_token
 from app.github_client import (
+    fetch_file_content,
+    fetch_pr_file_bundle,
     MAX_REVIEW_COMMENTS,
     create_check_run,
     create_review,
@@ -185,6 +189,30 @@ async def analyze_pr(repo: str, pr_number: int, head_sha: str, installation_id: 
         raise
 
 
+def _added_lines_by_file(added) -> dict[str, list[tuple[int, str]]]:
+    """Group parse_diff output into {path: [(line, content)]} for the analyzers."""
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for path, line, content in added:
+        grouped.setdefault(path, []).append((line, content))
+    return grouped
+
+
+def _bundle_first_fetcher(bundle, repo: str, head_sha: str, token: str):
+    """fetch_file that answers from the bundle, then falls back to one API call.
+
+    The bundle already holds every changed file plus ancestor manifests, so the
+    common path costs nothing. Anything else (a sibling .npmrc, a workspace root the
+    diff did not touch) is fetched once rather than treated as absent.
+    """
+    async def _fetch(path: str):
+        normalized = path.replace("\\", "/")
+        if normalized in bundle.files:
+            return bundle.files[normalized]
+        return await fetch_file_content(repo, normalized, head_sha, token)
+
+    return _fetch
+
+
 async def _run_pr_analysis(
     repo: str, pr_number: int, head_sha: str, token: str, check_run_id: Optional[int]
 ) -> dict:
@@ -208,12 +236,26 @@ async def _run_pr_analysis(
     for file_path, _line, _content in added:
         files[file_path] = files.get(file_path, 0) + 1
 
-    # check_exists injected so SQG001 uses the Redis-cached registry lookup;
-    # created_fn likewise for SQG007's established-package gate (ADR-025).
+    # Read the changed files (and their ancestor manifests) at head_sha, bounded.
+    # Before this, PR analysis had NO file content: every analyzer saw only the
+    # diff's own lines, so a rule that needs the surrounding file silently used its
+    # weakest path, and the census below was built from empty strings — which made
+    # every touched manifest look unparseable and forced its rules to PARTIAL
+    # (2026-12-02). Unfetched paths are recorded, not ignored.
+    bundle = await fetch_pr_file_bundle(repo, head_sha, list(files), token)
     repo_context = {
         "repo": repo, "head_sha": head_sha, "token": token,
         "check_exists": cached_existence,
         "created_fn": cached_registry_created,
+        # Same inputs a whole-repo scan gets, so the two paths cannot disagree about
+        # what a rule can see.
+        "files": bundle.files,
+        "ast_cache": BoundedAstCache(
+            settings.scan_ast_cache_entries, settings.scan_ast_cache_bytes
+        ),
+        "workspace_names": collect_workspace_names(bundle.files),
+        "fetch_file": _bundle_first_fetcher(bundle, repo, head_sha, token),
+        "added_by_file": _added_lines_by_file(added),
         "mode": "pr",
     }
     disabled = settings.disabled_analyzer_ids
@@ -230,7 +272,16 @@ async def _run_pr_analysis(
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.
-    census = take_census({path: "" for path in files})
+    # Census over what was actually READ. Building it from `{path: ""}` (the old
+    # shape) failed every manifest parse on empty content, marking manifest-backed
+    # rules PARTIAL on ordinary PRs.
+    census = take_census(bundle.files)
+    if bundle.unread:
+        logger.warning(
+            "%s path(s) in %s#%s could not be read at %s: %s",
+            len(bundle.unread), repo, pr_number, head_sha,
+            ", ".join(sorted(bundle.unread)[:5]),
+        )
 
     findings = []
     coverages: list[RuleCoverage] = []
@@ -243,7 +294,7 @@ async def _run_pr_analysis(
             continue
 
         coverage = plan_rule(rule_id, census)
-        if not coverage.covered and coverage.status == NOT_RUN_UNSUPPORTED:
+        if not coverage.covered and coverage.status == NOT_APPLICABLE:
             coverages.append(coverage)
             continue
 
