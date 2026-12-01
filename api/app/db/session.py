@@ -72,10 +72,21 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         for table, column, coltype in _ADDED_COLUMNS:
+            # One SAVEPOINT per column. On SQLite a failed DDL statement is
+            # harmless, but on PostgreSQL (asyncpg) ANY failed statement aborts the
+            # enclosing transaction and every later statement raises
+            # InFailedSQLTransactionError — so on an existing database the first
+            # already-present column crashed API startup outright (found 2026-12-02;
+            # all ten columns exist on every database past its first run).
+            # The exception must escape the `begin_nested()` block: SQLAlchemy only
+            # issues ROLLBACK TO SAVEPOINT for an exception leaving that block.
             try:
-                await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+                async with conn.begin_nested():
+                    await conn.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {coltype}"
+                    )
             except Exception:
-                pass  # column already exists
+                pass  # column already exists — the savepoint contained the abort
         # State which database is live, in absolute terms. When the API and worker
         # disagree about this path the dashboard silently serves another file's rows,
         # so it must be greppable in the logs of both processes.
