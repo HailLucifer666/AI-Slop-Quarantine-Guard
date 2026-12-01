@@ -31,7 +31,7 @@ from app.manifests import (
 )
 from app.registries import Existence, check_exists, normalize_pypi
 
-from .base import Confidence, Evidence, Finding, report_coverage_issue
+from .base import Confidence, Evidence, Finding, Witness, report_coverage_issue
 from .paths import in_test_path
 
 RULE_ID = "SQG001"
@@ -113,6 +113,11 @@ def _name_present(
 
 
 def _missing_finding(name: str, ecosystem: str, path: str, line: int, snippet: str) -> Finding:
+    # The witness is the registry answer itself: a third party can re-request this URL
+    # and see the same 404. Without it the finding would be an inference and could not
+    # be PROVEN — which is exactly the scan #42 failure mode, in the other direction.
+    from app.registries import _registry_url
+
     return Finding(
         category="dependency",
         confidence=Confidence.CERTAIN,
@@ -124,6 +129,12 @@ def _missing_finding(name: str, ecosystem: str, path: str, line: int, snippet: s
         evidence=Evidence(snippet=snippet.strip()),
         tool=f"registry:{ecosystem}",
         rule_id=RULE_ID,
+        context_engine="ast_or_manifest_parser",
+        witness=Witness(
+            kind="registry",
+            authority=_registry_url(ecosystem, name) or f"{ecosystem}:{name}",
+            observed="404",
+        ),
         fix_suggestion=f"Remove '{name}' or correct the package name; it is not published on {ecosystem}.",
     )
 

@@ -31,7 +31,7 @@ from app.redaction import (
     mask_secret as _redact,
 )
 
-from .base import Confidence, Evidence, Finding
+from .base import Confidence, Evidence, Finding, Witness
 from .paths import in_test_path, is_doc_path
 
 RULE_ID = "SQG002"
@@ -343,6 +343,11 @@ def _window(content: str, start: int, end: int) -> str:
 
 
 def _certain(label: str, match: str, path: str, line: int) -> Finding:
+    # A validated provider token is PROVEN because the token's own published format is
+    # the authority: prefix, length and alphabet all checked, and the witness records
+    # the span so a reader can look at the exact line. `token_format` is a proof
+    # substrate, not an inference — it is checked against the provider's rule, not
+    # guessed from context.
     return Finding(
         category="secret",
         confidence=Confidence.CERTAIN,
@@ -354,6 +359,12 @@ def _certain(label: str, match: str, path: str, line: int) -> Finding:
         evidence=Evidence(snippet=f"{label}: {_redact(match)}"),
         tool="regex",
         rule_id=RULE_ID,
+        context_engine="token_format",
+        witness=Witness(
+            kind="source_span",
+            authority=f"{path}:{line}",
+            observed=f"{label} matched its provider's published format",
+        ),
         fix_suggestion="Remove the secret, rotate it, and load it from an environment variable.",
     )
 

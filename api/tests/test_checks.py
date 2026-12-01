@@ -1,6 +1,6 @@
 """Phase 4 Check Run output: conclusion mapping, plain-English summary, annotations."""
 
-from app.analyzers.base import Confidence, Evidence, Finding
+from app.analyzers.base import Confidence, Evidence, Finding, VerificationTier
 from app.checks import (
     MAX_ANNOTATIONS,
     apply_block_eligibility,
@@ -157,27 +157,39 @@ def test_annotations_capped_at_50():
     assert len(anns) == MAX_ANNOTATIONS
 
 
-# --- block-eligibility invariant (Sprint A) ---------------------------------
+# --- block-eligibility invariant (Sprint A; tightened to PROVEN in RULE_VERSION 3.0)
 
-def test_is_block_eligible_only_certain_dependency_or_secret():
-    assert is_block_eligible("dependency", Confidence.CERTAIN) is True
-    assert is_block_eligible("secret", Confidence.CERTAIN) is True
-    # Wrong category, even when CERTAIN, never blocks.
-    assert is_block_eligible("license", Confidence.CERTAIN) is False
-    assert is_block_eligible("sast", Confidence.CERTAIN) is False
+def test_is_block_eligible_requires_a_proven_tier():
+    assert is_block_eligible("dependency", Confidence.CERTAIN, VerificationTier.PROVEN) is True
+    assert is_block_eligible("secret", Confidence.CERTAIN, VerificationTier.PROVEN) is True
+    # Wrong category, even when CERTAIN and proven, never blocks.
+    assert is_block_eligible("license", Confidence.CERTAIN, VerificationTier.PROVEN) is False
+    assert is_block_eligible("sast", Confidence.CERTAIN, VerificationTier.PROVEN) is False
     # Right category, lower confidence, never blocks.
-    assert is_block_eligible("dependency", Confidence.HIGH) is False
-    assert is_block_eligible("secret", Confidence.MEDIUM) is False
+    assert is_block_eligible("dependency", Confidence.HIGH, VerificationTier.PROVEN) is False
+    assert is_block_eligible("secret", Confidence.MEDIUM, VerificationTier.PROVEN) is False
+    # The 3.0 tightening: certainty is not proof. A HEURISTIC-tier CERTAIN finding —
+    # i.e. one with no witness — cannot block (scan #42: 4 CERTAIN blocks, all wrong).
+    assert is_block_eligible("dependency", Confidence.CERTAIN, VerificationTier.HEURISTIC) is False
+    assert is_block_eligible("secret", Confidence.CERTAIN, VerificationTier.EXTERNAL_ADVISORY) is False
+    # Fail-closed when the caller supplies no tier at all.
+    assert is_block_eligible("dependency", Confidence.CERTAIN) is False
 
 
 def test_apply_block_eligibility_corrects_a_divergent_flag():
     # A future rule wrongly marks an advisory CVE block-eligible; the resolver fixes it.
     bad = _finding(rule_id="SQG004", confidence=Confidence.HIGH, block=True, category="vulnerability")
-    # And a dependency 404 that forgot to set the flag gets it set.
+    # A proven dependency 404 that forgot to set the flag gets it set.
     missed = _finding(rule_id="SQG001", confidence=Confidence.CERTAIN, block=False, category="dependency")
-    apply_block_eligibility([bad, missed])
+    missed.tier = VerificationTier.PROVEN
+    # A CERTAIN finding with no witness must NOT get the flag back.
+    unwitnessed = _finding(
+        rule_id="SQG001", confidence=Confidence.CERTAIN, block=True, category="dependency"
+    )
+    apply_block_eligibility([bad, missed, unwitnessed])
     assert bad.block_eligible is False
     assert missed.block_eligible is True
+    assert unwitnessed.block_eligible is False
 
 
 # --- dedupe_findings (Sprint A) ---------------------------------------------

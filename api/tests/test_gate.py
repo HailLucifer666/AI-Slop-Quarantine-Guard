@@ -12,12 +12,14 @@ from app.analyzers.base import (
     Evidence,
     Finding,
     Remediation,
+    Witness,
     finalize,
 )
+from app.calibration import CalibrationLedger, StratumStats
 from app.analyzers.simplify import check_simplify
 from app.checks import build_review_comments, format_review_comment
 from app.coverage import CAPABILITIES, RAN, RuleCoverage, summarize
-from app.gate import CONCLUSION, GateInput, Verdict, conclusion_for, decide
+from app.gate import CONCLUSION, GateInput, PolicyProfile, Verdict, conclusion_for, decide
 from app.ingest import MAX_FILE_BYTES, read_zip, walk_dir
 
 
@@ -75,9 +77,77 @@ def test_gate_errored_rule_with_zero_findings_is_unverified():
 def test_gate_proven_finding_beats_unverified():
     cov = _coverage(override_rule="SQG004", override_status="timed_out")
     assert decide(GateInput(findings=[_f()], coverage=cov, block_mode=False)) is Verdict.FLAGGED
-    assert decide(
-        GateInput(findings=[_f()], coverage=cov, block_mode=True, blocked_rules=["SQG001"])
-    ) is Verdict.BLOCKED
+
+
+# --- the 5-condition blocking gate (RULE_VERSION 3.0) --------------------------
+
+def _proven(**kw):
+    """A CERTAIN dependency finding that carries a witness — i.e. PROVEN."""
+    f = _f(**kw)
+    f.witness = Witness(
+        kind="registry", authority="https://pypi.org/simple/fake-pkg", observed="404"
+    )
+    f.context_engine = "ast_or_manifest_parser"
+    finalize([f])
+    return f
+
+
+def _calibrated(rule_id: str = "SQG001", tp: int = 80, fp: int = 0) -> CalibrationLedger:
+    return CalibrationLedger(strata={(rule_id, "*"): StratumStats(rule_id, "*", tp, fp)})
+
+
+def _blocking(findings, cov=None, **kw):
+    return GateInput(
+        findings=findings,
+        coverage=_coverage() if cov is None else cov,
+        block_mode=True,
+        blocked_rules=["SQG001"],
+        profile=PolicyProfile.STRICT_CI,
+        ledger=_calibrated(),
+        **kw,
+    )
+
+
+def test_gate_blocks_a_proven_calibrated_finding_under_strict_ci():
+    assert decide(_blocking([_proven()])) is Verdict.BLOCKED
+
+
+def test_gate_refuses_to_block_under_the_default_advisory_profile():
+    inp = _blocking([_proven()])
+    assert decide(GateInput(**{**inp.__dict__, "profile": PolicyProfile.PR_ADVISORY})) is (
+        Verdict.FLAGGED
+    )
+
+
+def test_gate_refuses_to_block_without_calibration():
+    inp = _blocking([_proven()])
+    assert decide(GateInput(**{**inp.__dict__, "ledger": CalibrationLedger()})) is (
+        Verdict.FLAGGED
+    ), "an uncalibrated stratum must never block — that is the point of the LCB"
+
+
+def test_gate_refuses_to_block_when_the_rule_did_not_conclude():
+    cov = _coverage(override_rule="SQG001", override_status="timed_out")
+    assert decide(_blocking([_proven()], cov=cov)) is Verdict.FLAGGED
+
+
+def test_gate_refuses_to_block_a_finding_with_no_witness():
+    unwitnessed = _f()  # CERTAIN, but nothing a third party can re-check
+    finalize([unwitnessed])
+    assert decide(_blocking([unwitnessed])) is Verdict.FLAGGED
+
+
+def test_gate_refuses_to_block_an_external_tool_finding():
+    external = _proven()
+    external.source_engine = "semgrep"
+    external.context_engine = "sarif_external"
+    finalize([external])
+    assert decide(_blocking([external])) is Verdict.FLAGGED
+
+
+def test_gate_requires_block_mode_as_well_as_a_blocking_profile():
+    inp = _blocking([_proven()])
+    assert decide(GateInput(**{**inp.__dict__, "block_mode": False})) is Verdict.FLAGGED
 
 
 # --- ingest.py lockfile > 1 MB cap bug (F2) ---------------------------------------

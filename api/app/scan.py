@@ -137,6 +137,29 @@ def finding_to_dict(f: Finding) -> dict:
         "tool_version": f.tool_version,
         "evidence_hash": f.evidence_hash,
         "fingerprint": f.fingerprint,
+        # 3.0 identity + axes. `fingerprint` stays line-independent (PR-comment
+        # stability); `occurrence_id` is what a UI must key a card by.
+        "occurrence_id": f.occurrence_id,
+        "group_key": f.group_key,
+        "input_class": f.input_class,
+        "tier": f.tier.value,
+        "evidence_strength": f.evidence_strength.value,
+        "verification_state": f.verification_state.value,
+        "introduced_state": f.introduced_state.value,
+        "context_engine": f.context_engine,
+        "source_engine": f.source_engine,
+        "witness": (
+            {
+                "kind": f.witness.kind,
+                "authority": f.witness.authority,
+                "observed": f.witness.observed,
+                "digest": f.witness.digest,
+            }
+            if f.witness is not None
+            else None
+        ),
+        "counterevidence": list(f.counterevidence),
+        "limitations": list(f.limitations),
         # Review-grade detail. Empty/None means "no source stated this", which is why
         # these are never defaulted to a plausible-looking value.
         "cwe": list(f.cwe),
