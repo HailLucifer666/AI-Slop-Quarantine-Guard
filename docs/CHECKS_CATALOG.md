@@ -117,7 +117,10 @@ Each check is normalized into one universal **Finding** record:
 
 ### False-Positive Controls
 
-- **Scope to code files only:** skip `*.md`, `*.txt`, comments in generated code.
+- **Scope to code files only:** skip `*.md`, `*.mdx`, `*.markdown`, `*.rst`, `*.txt`, `*.adoc` — the shared
+  `DOC_EXTENSIONS` vocabulary in `analyzers/paths.py`, used by every detector that draws the prose/code line.
+  Scan #42 (2026-12-02) reported 111 findings from ONE documentation snippet duplicated across 18 locale
+  directories, because `.mdx` was missing from three detector-local copies of that list.
 - **TODO flags only in its marker forms (2026-11-12):** colon (`TODO:`), dash (`TODO - fix`), attributed (`TODO(owner): fix`), @-prefixed (`@todo fix`), or bare at end of line — prose that merely mentions the word ("there is still todo work") is not a stub. Deliberate loss, recorded: a prose sentence that merely ends in the bare word ("it's a todo.") no longer flags. `FIXME`/`HACK`/`XXX` keep their bare-word behavior: a prose sentence and `// XXX fix this` have the same shape, so no sound tightening exists there.
 - **Context window:** look for surrounding implementation; if the function is complete and the TODO is aspirational, downgrade to skip.
 - **Allowlist patterns:** intentional placeholders like `# noqa: E501` or `# type: ignore`.
@@ -381,8 +384,8 @@ The `confidence_resolver` module centralizes this logic (one place to audit, uni
 | Check | Category | Tools (today) | Coverage today | Confidence | Block-Eligible |
 |---|---|---|---|---|---|
 | SQG001 | Dependency | Registry APIs (PyPI, npm, crates.io) | pypi, npm, crates | CERTAIN | ✓ |
-| SQG002 | Secrets | In-process regex + format validation | all text files | CERTAIN/HIGH | ✓ |
-| SQG003 | Placeholders | Regex | all text files | MEDIUM | ✗ |
+| SQG002 | Secrets | In-process regex + format validation | all text files (docs/examples downgraded to advisory) | CERTAIN/HIGH | ✓ |
+| SQG003 | Placeholders | Regex | code files only — documentation extensions are prose, not stubs | MEDIUM | ✗ |
 | SQG004 | CVE | OSV.dev HTTP API | pypi, npm, crates, go, maven, rubygems, packagist, nuget | HIGH | ✗ |
 | SQG005 | License | Registry license metadata; `composer.lock` declared licenses | pypi, npm, packagist | HIGH/MEDIUM | ✗ |
 | SQG006 | SAST | Regex sink detector | Python, JS/TS only | HIGH/MEDIUM | ✗ |
