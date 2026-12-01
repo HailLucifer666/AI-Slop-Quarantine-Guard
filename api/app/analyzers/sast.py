@@ -25,12 +25,11 @@ from app.diff import parse_diff
 
 from .ast_ctx import HAS_TREE_SITTER, FileAst, parse_file_ast, ts_lang_for
 from .base import Confidence, Evidence, Finding
-from .paths import in_test_path
+from .paths import in_test_path, is_doc_path
 from .textctx import comment_start, inside_block_comment, inside_string_literal, lang_for
 
 RULE_ID = "SQG006"
 
-_DOC_EXTENSIONS = (".md", ".markdown", ".rst", ".txt")
 _ALLOWLIST = ("# nosec", "// nosec")
 
 _PY_EXT = (".py",)
@@ -122,7 +121,7 @@ def _destructured_exec_names(added: list[tuple[int, str]]) -> set[str]:
 
 def _patterns_for(path: str):
     low = path.lower()
-    if low.endswith(_DOC_EXTENSIONS):
+    if is_doc_path(low):
         return None
     if low.endswith(_PY_EXT):
         return _PY_PATTERNS

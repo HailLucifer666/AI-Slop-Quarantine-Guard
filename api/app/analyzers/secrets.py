@@ -32,7 +32,7 @@ from app.redaction import (
 )
 
 from .base import Confidence, Evidence, Finding
-from .paths import in_test_path
+from .paths import in_test_path, is_doc_path
 
 RULE_ID = "SQG002"
 
@@ -73,11 +73,13 @@ _PEM_BODY = re.compile(r"^[A-Za-z0-9+/]{32,}={0,2}$")
 # Files that are illustrative by nature — examples, templates, docs. A "secret" here
 # is almost always a placeholder showing the expected shape (e.g. .env.example,
 # docker-compose example values, a key snippet in docs), so a distinctive match is
-# surfaced as HIGH/advisory rather than block-eligible.
+# surfaced as HIGH/advisory rather than block-eligible. Documentation extensions are
+# NOT listed here: they come from the shared ``is_doc_path`` vocabulary, because a
+# hand-kept copy of them is exactly how ``.mdx`` was missed and scan #42 reported a
+# docs snippet as a live blockable secret.
 _EXAMPLE_PATH = re.compile(
     r"(?:^|/)(?:docs?|examples?|samples?)(?:/|$)"
     r"|\.(?:example|sample|dist|template)(?:$|\.)"
-    r"|\.(?:md|markdown|rst|txt)$"
     r"|(?:^|/)\.env\.[^/]*example"
     r"|(?:^|/)\.env(?:\.[^/]*)?\.local$"  # .env.local / .env.production.local — local, gitignored, not a committed leak
     r"|(?:^|/)docker-compose"  # compose files carry local/dev/test config, not real leaks
@@ -473,7 +475,7 @@ async def check_secrets(diff: str, repo_context: dict) -> List[Finding]:
 
     for path, added in by_file.items():
         in_test = in_test_path(path)
-        in_example = bool(_EXAMPLE_PATH.search(path))
+        in_example = bool(_EXAMPLE_PATH.search(path)) or is_doc_path(path)
         is_rust = path.lower().endswith(".rs")
         in_rust_test_block = False
         for idx, (line, content) in enumerate(added):

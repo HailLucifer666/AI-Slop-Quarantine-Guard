@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 import pathspec
 
 from app.config import settings
+from app.analyzers.paths import DOC_EXTENSIONS
 from app.manifests import MANIFEST_ECOSYSTEM, VERSIONED_MANIFEST_ECOSYSTEM
 
 logger = logging.getLogger(__name__)
@@ -166,7 +167,7 @@ _SOURCE_EXTS = frozenset({
     ".lua", ".dart", ".ex", ".exs", ".erl", ".hs", ".pl", ".r", ".m", ".mm",
     ".proto", ".tf", ".sol",
 })
-_DOC_EXTS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+_DOC_EXTS = frozenset(DOC_EXTENSIONS)
 _MANIFEST_NAMES = frozenset(MANIFEST_ECOSYSTEM) | frozenset(VERSIONED_MANIFEST_ECOSYSTEM)
 
 

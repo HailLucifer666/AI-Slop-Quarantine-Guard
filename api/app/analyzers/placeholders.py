@@ -27,13 +27,10 @@ from app.diff import parse_diff
 
 from .ast_ctx import HAS_TREE_SITTER, parse_file_ast, ts_lang_for
 from .base import Confidence, Evidence, Finding
-from .paths import in_test_path
+from .paths import in_test_path, is_doc_path
 from .textctx import inside_string_literal, lang_for
 
 RULE_ID = "SQG003"
-
-# Files where these patterns are noise rather than signal.
-_DOC_EXTENSIONS = (".md", ".markdown", ".rst", ".txt")
 
 # Ignore/attribute files hold glob patterns, not code — `*TODO*` in .gitignore is a
 # file pattern, not a TODO marker. Skip them by basename.
@@ -111,7 +108,7 @@ def _is_code_file(path: str) -> bool:
     base = low.replace("\\", "/").rsplit("/", 1)[-1]
     if base in _IGNORE_FILES:
         return False
-    return not low.endswith(_DOC_EXTENSIONS)
+    return not is_doc_path(low)
 
 
 def _ast_line_context(
