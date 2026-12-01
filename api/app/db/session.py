@@ -5,7 +5,13 @@ Uses SQLAlchemy 2.0 async with asyncio.
 
 import logging
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from typing import AsyncGenerator
 
 from ..config import settings
@@ -29,12 +35,40 @@ def _to_async_url(url: str) -> str:
     return url
 
 
+def configure_sqlite(target: AsyncEngine, busy_timeout_ms: int = 5000) -> None:
+    """Apply the two SQLite pragmas that keep concurrent readers from failing.
+
+    ``journal_mode=WAL`` lets a reader (the API serving the dashboard) continue while
+    the worker writes a scan row; the default rollback journal blocks it and surfaces
+    as "database is locked" under exactly the two-process load this product runs.
+    ``busy_timeout`` makes a write wait for the lock instead of failing immediately.
+    Both are applied per connection, because ``busy_timeout`` is a per-connection
+    setting and a pooled connection that missed it would behave differently from its
+    neighbours.
+
+    Called for the app engine below and for any engine a test builds, so the behaviour
+    under test is the behaviour production gets.
+    """
+    if target.dialect.name != "sqlite":
+        return
+
+    @event.listens_for(target.sync_engine, "connect")
+    def _sqlite_pragmas(dbapi_connection, _connection_record) -> None:  # noqa: ANN001
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        finally:
+            cursor.close()
+
+
 # Create async engine
 engine = create_async_engine(
     _to_async_url(settings.database_url),
     echo=False,
     pool_pre_ping=True,
 )
+configure_sqlite(engine)
 
 # Create async session factory (async_sessionmaker is the typed SA 2.0 factory
 # for AsyncEngine; plain sessionmaker only accepts Engine/Connection).

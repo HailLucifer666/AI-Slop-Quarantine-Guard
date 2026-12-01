@@ -50,6 +50,7 @@ from app.coverage import (
     take_census,
 )
 from app.analyzers.ast_ctx import BoundedAstCache
+from app.db.session import init_db
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
 from app.manifests import collect_workspace_names
@@ -631,6 +632,11 @@ async def run_worker() -> None:
     sitting in the processing list, recovered on the next startup, instead of the
     old plain BRPOP which discarded the job from Redis the instant it was popped.
     """
+    # Create/migrate the schema before touching any table. The API normally starts
+    # first, but a worker-only start (run_worker_supervised.bat, a container with one
+    # process per worker) previously found no tables at all and failed every job.
+    await init_db()
+
     await _recover_startup_state()
 
     logger.info("worker started, consuming %s + %s", WEBHOOK_QUEUE_KEY, SCAN_QUEUE_KEY)

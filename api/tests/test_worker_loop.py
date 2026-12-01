@@ -258,3 +258,48 @@ async def test_an_unexpected_error_inside_a_job_does_not_end_the_loop(monkeypatc
 
     with pytest.raises(StopLoop):
         await worker.run_worker()
+
+
+@pytest.mark.asyncio
+async def test_the_worker_creates_the_schema_before_recovering_jobs(monkeypatch):
+    """A worker started before the API on a fresh database must not find no tables.
+
+    `run_worker` previously went straight to `_recover_startup_state()`, which reads
+    and writes `scans`. Started alone (run_worker_supervised.bat, one process per
+    worker in a container), every job failed against a database with no schema.
+    Ordering is the assertion, not just presence: recovery must not run first.
+    """
+    import asyncio as _asyncio
+
+    order: list[str] = []
+
+    async def fake_init_db():
+        order.append("init_db")
+
+    async def fake_recover():
+        order.append("recover")
+
+    async def fake_ping():
+        return True
+
+    async def fake_touch():
+        return None
+
+    async def block_forever(_source=None, _proc=None):
+        await _asyncio.Event().wait()  # never set: the loop parks here
+
+    monkeypatch.setattr(worker, "init_db", fake_init_db)
+    monkeypatch.setattr(worker, "_recover_startup_state", fake_recover)
+    monkeypatch.setattr(worker, "ping_redis", fake_ping)
+    monkeypatch.setattr(worker, "touch_worker_heartbeat", fake_touch)
+    monkeypatch.setattr(worker, "_poll_for_job", block_forever)
+
+    task = _asyncio.create_task(worker.run_worker())
+    await _asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except _asyncio.CancelledError:
+        pass
+
+    assert order[:2] == ["init_db", "recover"], order
