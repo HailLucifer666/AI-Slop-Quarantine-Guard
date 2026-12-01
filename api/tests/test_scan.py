@@ -202,8 +202,15 @@ async def test_scan_reports_skipped_files():
 
 @pytest.mark.asyncio
 async def test_run_scan_emits_honest_phase_progress():
-    """on_progress fires once per analyzer (rising index) plus a final 'reporting' —
-    real phase data, no invented %/ETA."""
+    """on_progress fires once per analyzer COMPLETION plus a final 'reporting'.
+
+    The index is the completed count (1..8), not the analyzer's dispatch slot: the
+    scan #42 contract pinned `[0..7]` here, which every gather-dispatched analyzer
+    satisfied within milliseconds of starting — a progress metric that could not
+    distinguish "started" from "finished" (kee class 14, false green). The phase of
+    each callback is whichever rule finished, so the set is asserted rather than
+    the order.
+    """
     calls: list[dict] = []
 
     async def cb(payload: dict) -> None:
@@ -212,10 +219,15 @@ async def test_run_scan_emits_honest_phase_progress():
     await run_scan({"a.py": "x = 1\n"}, on_progress=cb)
 
     assert len(calls) == 9  # 8 analyzers + reporting
-    assert [c["index"] for c in calls] == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert [c["index"] for c in calls] == [1, 2, 3, 4, 5, 6, 7, 8, 8]
+    assert [c["completed"] for c in calls[:-1]] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert all(c["total"] == 8 for c in calls)
-    assert calls[0]["phase"] == "dependencies"
     assert calls[-1]["phase"] == "reporting"
+    # Every analyzer reports exactly once, whatever order they finish in.
+    assert sorted(c["phase"] for c in calls[:-1]) == sorted(
+        ["dependencies", "placeholders", "secrets", "vulnerabilities",
+         "sast", "licenses", "typosquat", "simplify"]
+    )
     assert all(c["files_total"] == 1 for c in calls)
     # findings_so_far is monotonic non-decreasing
     counts = [c["findings_so_far"] for c in calls]

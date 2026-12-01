@@ -13,7 +13,7 @@ pass unless it is recorded separately — see app.coverage.
 import asyncio
 import logging
 import time
-from typing import Awaitable, Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from app.analyzers.base import Confidence, CoverageIssue, Finding, finalize
 from app.analyzers.dependencies import check_dependencies
@@ -329,21 +329,21 @@ async def run_scan(
     findings: List[Finding] = []
     coverages: List[RuleCoverage] = []
 
-    # Prepare per-rule execution plan in stable order, then run all active analyzers
-    # concurrently via asyncio.gather so I/O-bound (registry/OSV) and CPU-bound
-    # (off-loop thread) checks overlap instead of waiting serially.
+    # Run all analyzers concurrently so I/O-bound (registry/OSV) and CPU-bound
+    # (off-loop thread) checks overlap instead of waiting serially — but report
+    # progress as each one FINISHES, not as each one STARTS.
+    #
+    # Scan #42 (anomalyco/opencode, 2026-12-02): the previous version fired
+    # on_progress at the top of every analyzer, before its first await. All eight
+    # callbacks therefore ran within milliseconds, the dashboard jumped to 8/8
+    # (100%) immediately, and findings_so_far stayed 0 for the whole 3m37s scan
+    # because `findings` is only populated once every result is in. `completed_count`
+    # was incremented and never read.
     completed_count = 0
     progress_lock = asyncio.Lock()
+    phases = [phase for phase, _rule_id, _run in analyzers]
 
     async def _execute_one(idx: int, phase: str, rule_id: str, run: Callable):
-        nonlocal completed_count
-        if on_progress:
-            async with progress_lock:
-                await on_progress({
-                    "phase": phase, "index": idx, "total": total,
-                    "findings_so_far": len(findings), "files_total": files_total,
-                })
-
         if rule_id in disabled:
             return [], RuleCoverage(
                 rule_id, CAPABILITIES[rule_id].title if rule_id in CAPABILITIES else rule_id,
@@ -356,7 +356,7 @@ async def run_scan(
 
         rule_started = time.monotonic()
         produced: List[Finding] = []
-        issues: List[CoverageIssue] = []
+        issues: list[CoverageIssue] = []
         scoped_context = {**repo_context, "coverage_issues": issues}
         try:
             produced = await _run_analyzer(rule_id, lambda: run(scoped_context), rule_budget)
@@ -371,20 +371,42 @@ async def run_scan(
             logger.exception("analyzer %s (%s) failed", phase, rule_id)
         note_analyzer_issues(coverage, issues)
         coverage.duration_ms = int((time.monotonic() - rule_started) * 1000)
-        completed_count += 1
         return produced, coverage
 
-    # Run concurrently while preserving deterministic analyzer ordering in results.
-    results_per_rule = await asyncio.gather(
-        *(_execute_one(idx, phase, rule_id, run) for idx, (phase, rule_id, run) in enumerate(analyzers))
-    )
-    for produced, coverage in results_per_rule:
-        findings += produced
-        coverages.append(coverage)
+    # asyncio.wait(FIRST_COMPLETED) rather than gather, so each finished rule is
+    # accounted for — and its findings counted — while the rest are still running.
+    # (`asyncio.as_completed` is not portable here: it yields futures on 3.12 and
+    # an async iterator on 3.13, and this project supports both.) Results are
+    # stored by index so the report keeps its deterministic analyzer ordering.
+    tasks = {
+        asyncio.create_task(_execute_one(idx, phase, rule_id, run)): idx
+        for idx, (phase, rule_id, run) in enumerate(analyzers)
+    }
+    ordered: List[Optional[Tuple[List[Finding], RuleCoverage]]] = [None] * total
+    pending = set(tasks)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for finished in done:
+            idx = tasks[finished]
+            produced, coverage = finished.result()
+            ordered[idx] = (produced, coverage)
+            findings += produced
+            completed_count += 1
+            if on_progress:
+                async with progress_lock:
+                    await on_progress({
+                        "phase": phases[idx], "index": completed_count,
+                        "completed": completed_count, "total": total,
+                        "findings_so_far": len(findings), "files_total": files_total,
+                    })
+
+    for entry in ordered:
+        assert entry is not None  # every task is awaited above
+        coverages.append(entry[1])
 
     if on_progress:
         await on_progress({
-            "phase": "reporting", "index": total, "total": total,
+            "phase": "reporting", "index": total, "completed": total, "total": total,
             "findings_so_far": len(findings), "files_total": files_total,
         })
 

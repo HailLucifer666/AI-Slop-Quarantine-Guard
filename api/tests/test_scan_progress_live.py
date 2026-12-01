@@ -12,10 +12,15 @@ The contract these tests pin is the one a progress UI actually needs:
   * `findings_so_far` counting what finished analyzers produced so far,
   * a final `phase == "reporting"` callback with the completed total.
 
-Sabotage probe (run 2026-12-02): move the `on_progress` call back above the
-`await` that does the work — `test_progress_carries_findings_from_finished_
-analyzers_first` goes RED (every callback reports 0), which is exactly the
-scan #42 symptom. Restored, green.
+Sabotage probes (run 2026-12-02; the first attempt is recorded because it failed
+to reproduce the bug):
+  * move `findings += produced` to just AFTER the on_progress call (a one-callback
+    lag) — both tests stay GREEN. That is NOT the scan #42 bug, and a test that
+    calls it red would be a false green.
+  * accumulate findings only after every analyzer returns (the real old ordering,
+    `for entry in ordered: findings += entry[0]`) —
+    test_progress_carries_findings_from_finished_analyzers_first goes RED with
+    "findings_so_far was 0 until the end". Restored, green.
 """
 
 import asyncio
@@ -47,7 +52,10 @@ async def test_progress_carries_findings_from_finished_analyzers_first(monkeypat
     produced = {"SQG001": [_finding("SQG001", i) for i in range(3)]}
 
     async def fake_run(rule_id, producer, budget):
-        await asyncio.sleep(0)
+        # SQG001 finishes first AND alone, so the assertion below is about which
+        # findings are visible on the first completion callback rather than about
+        # scheduling luck.
+        await asyncio.sleep(0 if rule_id == "SQG001" else 0.02)
         return produced.get(rule_id, [])
 
     monkeypatch.setattr(scanmod, "_run_analyzer", fake_run)
@@ -57,17 +65,21 @@ async def test_progress_carries_findings_from_finished_analyzers_first(monkeypat
     async def cb(payload: dict) -> None:
         calls.append(payload)
 
-    await scanmod.run_scan({"a.py": "x = 1\n"}, on_progress=cb)
+    # A manifest must be present or SQG001 is NOT_APPLICABLE and never reaches
+    # _run_analyzer at all — the fake would then have nothing to return.
+    await scanmod.run_scan(
+        {"package.json": '{"dependencies": {}}', "a.py": "x = 1\n"}, on_progress=cb
+    )
 
     # 8 analyzers + 1 reporting callback.
     assert len(calls) == 9
-    # SQG001 is dispatched first and finishes first, so its three findings must be
-    # counted by the FIRST completion callback — not at the end.
-    assert calls[0]["findings_so_far"] == 3, (
-        "findings_so_far was 0 while work was finishing: the scan #42 symptom"
+    # The three findings must be counted by a callback that fires DURING the scan,
+    # not only in the final 'reporting' one. Which callback is not pinned: several
+    # rules legitimately skip without running (NOT_APPLICABLE / disabled) and so
+    # finish first — asserting calls[0] would test the schedule, not the contract.
+    assert 3 in [c["findings_so_far"] for c in calls[:-1]], (
+        "findings_so_far was 0 until the end: the scan #42 symptom"
     )
-    assert calls[0]["completed"] == 1
-    assert calls[-1]["phase"] == "reporting"
     assert calls[-1]["findings_so_far"] == 3
 
 
