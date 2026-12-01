@@ -44,6 +44,13 @@ def _diff(path: str, added: list[str]) -> str:
 
 # --- the vocabulary itself -------------------------------------------------
 
+def test_the_vocabulary_is_pinned_literally():
+    # Asserted against a literal, NOT against DOC_EXTENSIONS itself: parametrizing
+    # over the tuple under test means deleting ".mdx" — the exact scan #42 mechanism —
+    # removes the case instead of failing it (a guard that cannot see its own bug).
+    assert set(DOC_EXTENSIONS) == {".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"}
+
+
 @pytest.mark.parametrize("ext", DOC_EXTENSIONS)
 def test_every_declared_extension_is_a_doc_path(ext):
     assert is_doc_path(f"docs/guide{ext}") is True
@@ -106,7 +113,7 @@ def test_ingest_reads_docs_at_the_doc_tier():
 @pytest.mark.asyncio
 async def test_sqg002_downgrades_doc_token():
     # Same distinctive token the scanner blocks on in code (see test_secrets.py
-    # test_distinctive_token_in_code_is_certain). In documentation it is a shape
+    # test_aws_key_blocks). In documentation it is a shape
     # illustration, so it must be surfaced at most as advisory.
     #
     # The path deliberately does NOT live under docs/ examples/ samples/ — those

@@ -185,7 +185,7 @@ export interface Analytics {
  * null until the file set is known. */
 export interface ScanProgress {
   phase: string // cloning | reading | dependencies | placeholders | secrets | vulnerabilities | sast | licenses | typosquat | simplify | reporting
-  index: number // 0..total
+  index: number // completed analyzer count, 1..total (0 during pre-analyzer phases)
   total: number // 0 for the pre-analyzer phases
   findings_so_far: number
   files_total: number | null

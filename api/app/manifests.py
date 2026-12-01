@@ -249,17 +249,26 @@ def _cargo_dep_tables(data: dict) -> List[tuple[str, dict]]:
 def _resolve_cargo_spec(name: str, spec: object, section: str) -> Optional[CargoDependency]:
     """One dependency table entry → the registry-checkable dependency it declares.
 
-    Returns None for every form a public registry cannot answer for:
-    ``path``/``git``/``url`` (local or VCS), a non-default ``registry`` (may be
-    private — a public 404 would prove nothing about it), and a bare table with no
-    version (a shape this parser does not understand). Never a guess.
+    Returns None only for forms a public registry cannot answer for: a table with
+    ``path``, ``git`` or ``url`` (local or VCS source), or a ``registry`` naming
+    something other than cargo's ``crates-io`` (a named registry may be private, so a
+    public 404 would prove nothing about it).
+
+    A table with no ``version`` key (``foo = { features = [] }``) IS returned, with an
+    empty version: the NAME is still a real registry question, and the caller checks
+    existence, not the version. An empty version is not a guess — it is the absence of
+    a claim about which version.
     """
     if not isinstance(spec, dict):
         return CargoDependency(name=name, local_key=name, version=str(spec), section=section)
     if any(k in spec for k in ("path", "git", "url")):
         return None
-    if spec.get("registry") is not None:
-        return None  # named registry: possibly private, so absence proves nothing
+    registry = spec.get("registry")
+    if registry is not None and registry != "crates-io":
+        # A named registry may be private, so a public 404 would prove nothing.
+        # `crates-io` is cargo's own name for the DEFAULT public registry, so a 404
+        # there IS meaningful and is checked.
+        return None
     target = spec.get("package")
     registry_name = target if isinstance(target, str) and target.strip() else name
     return CargoDependency(
@@ -332,10 +341,14 @@ def parse_cargo_manifest(content: str, *, workspace_root: Optional[str] = None) 
 def parse_cargo_toml(content: str) -> Dict[str, str]:
     """Extract {crate: version} from Cargo dependency tables.
 
-    Kept as the simple name→version view for callers (SQG005/SQG007) that only
-    need the set. Inherited ``workspace = true`` dependencies are absent: their
-    real spec is in another file, and a version this file does not state would be
-    an invention. See ``parse_cargo_manifest`` for the full picture.
+    The simple name→version view behind ``extract_dependency_names`` (used by
+    ``manifest_parse_error``'s validation and by the tests). SQG001 does NOT use it
+    for Cargo — it calls ``parse_cargo_manifest`` directly, which can resolve
+    ``workspace = true`` against the workspace root.
+
+    Inherited dependencies are absent here: their real spec is in another file, and a
+    version this file does not state would be an invention. See
+    ``parse_cargo_manifest`` for the full picture.
     """
     manifest = parse_cargo_manifest(content)
     return {dep.name: dep.version for dep in manifest.dependencies}
@@ -430,7 +443,12 @@ def collect_workspace_names(files: Dict[str, str]) -> Dict[str, set[str]]:
             project = data.get("project")
             name = project.get("name") if isinstance(project, dict) else None
             if not (isinstance(name, str) and name.strip()):
-                poetry = data.get("tool", {}).get("poetry", {})
+                # `tool` and `tool.poetry` are TOML-ordinary keys: either can legally be
+                # a string or an array, and `.get` on a string raises. This function is
+                # documented as skipping malformed files, and it runs outside any try in
+                # run_scan — an AttributeError here crashed the whole scan.
+                tool = data.get("tool")
+                poetry = tool.get("poetry") if isinstance(tool, dict) else None
                 name = poetry.get("name") if isinstance(poetry, dict) else None
             if isinstance(name, str) and name.strip():
                 declared.setdefault(ecosystem, set()).add(normalize_pypi(name))

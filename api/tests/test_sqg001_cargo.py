@@ -327,3 +327,80 @@ async def test_declared_crate_still_downgrades_a_direct_404():
     assert len(findings) == 1
     assert findings[0].block_eligible is False
     assert "workspace-internal" in findings[0].message
+
+
+# --- reviewer findings, 2026-12-02 (wrong-table arrays, last element, sub-tables) ---
+
+@pytest.mark.asyncio
+async def test_last_array_element_without_a_comma_is_anchored():
+    # A multi-line array's LAST element has no trailing comma. The first grammar
+    # required a `,` or `]` after the closing quote and silently dropped it.
+    content = (
+        "[project]\n"
+        'dependencies = [\n  "sqg-package>=1",\n  "requests==2",\n  "last-package"\n]\n'
+    )
+    findings, queried, _issues = await _run(
+        "pyproject.toml", content, published={"requests"}
+    )
+    assert "last-package" in queried
+    assert any(f.line_start == 5 for f in findings)
+
+
+@pytest.mark.asyncio
+async def test_a_bare_name_in_a_features_array_is_not_a_dependency():
+    # `default = ["opencode-plugin"]` in [features] mentions a crate; it declares
+    # nothing. Anchoring there puts a finding on a line the PR never touched.
+    content = (
+        "[dependencies]\n"
+        'opencode-plugin.workspace = true\n'
+        "[features]\n"
+        'default = ["opencode-plugin"]\n'
+    )
+    root = '[workspace]\n[workspace.dependencies]\nopencode-plugin = { version = "0.1" }\n'
+    findings, _queried, _issues = await _run(
+        "crates/tui/Cargo.toml", content, files={"Cargo.toml": root}
+    )
+    assert len(findings) == 1
+    assert findings[0].line_start == 2, "anchored on the [features] array instead"
+
+
+@pytest.mark.asyncio
+async def test_a_keywords_array_does_not_anchor_a_dependency():
+    content = '[project]\nname = "x"\nkeywords = ["requests"]\n'
+    findings, _queried, _issues = await _run("pyproject.toml", content)
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_a_dependency_subtable_header_is_the_anchor():
+    # `[dependencies.foo]` + `version = "1"` declares `foo`; only the header names it.
+    content = '[dependencies.sqg-package]\nversion = "1.0"\nfeatures = ["x"]\n'
+    findings, queried, _issues = await _run("Cargo.toml", content)
+    assert queried == ["sqg-package"]
+    assert len(findings) == 1
+    assert findings[0].line_start == 1
+
+
+@pytest.mark.asyncio
+async def test_crates_io_registry_is_still_checked():
+    # `registry = "crates-io"` names the DEFAULT public registry; a 404 there means
+    # something. A private registry name still means nothing.
+    content = '[dependencies]\nsqg-package = { version = "1", registry = "crates-io" }\n'
+    findings, queried, _issues = await _run("Cargo.toml", content)
+    assert queried == ["sqg-package"] and len(findings) == 1
+
+
+def test_collect_workspace_names_survives_a_non_table_tool_key():
+    # `tool = "x"` is valid TOML. The fallback used `.get` on it, and this function
+    # runs outside any try in run_scan — one such pyproject crashed the whole scan.
+    declared = collect_workspace_names(
+        {"pyproject.toml": 'tool = "not a table"\n[project]\nname = "app"\n'}
+    )
+    assert declared["pypi"] == {"app"}
+
+
+def test_collect_workspace_names_reads_poetry_name():
+    declared = collect_workspace_names(
+        {"pyproject.toml": '[tool.poetry]\nname = "poetry-app"\n'}
+    )
+    assert declared["pypi"] == {"poetry-app"}

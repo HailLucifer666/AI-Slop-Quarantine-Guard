@@ -75,8 +75,10 @@ _PEM_BODY = re.compile(r"^[A-Za-z0-9+/]{32,}={0,2}$")
 # docker-compose example values, a key snippet in docs), so a distinctive match is
 # surfaced as HIGH/advisory rather than block-eligible. Documentation extensions are
 # NOT listed here: they come from the shared ``is_doc_path`` vocabulary, because a
-# hand-kept copy of them is exactly how ``.mdx`` was missed and scan #42 reported a
-# docs snippet as a live blockable secret.
+# hand-kept copy of them is exactly how ``.mdx`` was missed (scan #42, 2026-12-02).
+# That produced 111 non-blocking SQG003 documentation findings — the same class of
+# false positive here would have been a blockable secret, which is why this detector
+# shares the vocabulary rather than keeping a fifth copy.
 _EXAMPLE_PATH = re.compile(
     r"(?:^|/)(?:docs?|examples?|samples?)(?:/|$)"
     r"|\.(?:example|sample|dist|template)(?:$|\.)"

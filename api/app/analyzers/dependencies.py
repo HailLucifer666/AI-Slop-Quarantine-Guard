@@ -45,6 +45,40 @@ def _added_lines_by_file(diff: str) -> dict[str, list[tuple[int, str]]]:
     return grouped
 
 
+# Keys whose TOML value is a list of dependency requirements. An array element is a
+# declaration only inside these (or as a bare element line, see _declares): a bare
+# `"name"` inside `[features] default = ["opencode-plugin"]` or a `keywords = [...]`
+# array is not a dependency, and anchoring there would put a real finding on a line
+# the PR never touched.
+_TOML_DEP_ARRAY_KEYS = frozenset(
+    {"dependencies", "dev-dependencies", "build-dependencies", "optional-dependencies",
+     "dependency-groups", "requires"}
+)
+
+# A sub-table that declares ONE dependency: `[dependencies.foo]`, and the same under
+# `[workspace.…]` or `[target.'cfg'.…]`. The body lines name `version`/`features`,
+# never `foo`, so the header is the only anchor.
+_TOML_DEP_SUBTABLE = re.compile(
+    r"^\s*\[\s*(?:workspace\.|target\.[^\]]*\.)?(?:dev-|build-)?dependencies\."
+    r"(?:\"(?P<dq>[^\"]+)\"|'(?P<sq>[^']+)'|(?P<bare>[A-Za-z0-9_-]+))\s*\]\s*$"
+)
+
+# `key = [` where key is NOT a dependency container — the array on this line belongs
+# to something else, so its elements cannot declare a dependency.
+_TOML_ASSIGNMENT = re.compile(
+    r"^\s*(?:\"(?P<dq>[^\"]+)\"|'(?P<sq>[^']+)'|(?P<bare>[A-Za-z0-9_.-]+))\s*="
+)
+
+
+def _toml_array_element_allowed(line: str) -> bool:
+    """False when this line's array belongs to a non-dependency key."""
+    match = _TOML_ASSIGNMENT.match(line)
+    if match is None:
+        return True  # a bare array element lives on its own line
+    key = match.group("dq") or match.group("sq") or match.group("bare") or ""
+    return key.rsplit(".", 1)[-1] in _TOML_DEP_ARRAY_KEYS
+
+
 def _declares(line: str, key: str, *, fmt: str = "toml") -> bool:
     """True when ``line`` DECLARES ``key`` as a dependency, rather than mentions it.
 
@@ -57,24 +91,41 @@ def _declares(line: str, key: str, *, fmt: str = "toml") -> bool:
     * ``requirements`` — the name may stand alone: ``sqg-pkg`` with no specifier is
       a valid requirement (caught by the proof corpus fixture
       ``hallucinated-dependency``, which went 1/1 -> 0/1 until this branch existed).
-    * ``toml`` — a table key, dotted allowed (``serde.workspace = true``), or a
-      PEP 508 string inside an array (``dependencies = ["requests==2"]``).
+    * ``toml`` — a table key (dotted allowed: ``serde.workspace = true``), a
+      ``[dependencies.foo]`` sub-table header, or a PEP 508 string inside a
+      dependency ARRAY (``dependencies = ["requests==2"]``, a multi-line element
+      with or without a trailing comma, and the last element before ``]``).
     """
     token = re.escape(key)
     if fmt == "json":
         return re.search(rf'(?:^\s*|[{{,]\s*)"{token}"\s*:', line) is not None
     if fmt == "requirements":
         return re.match(rf"""^\s*{token}(?=$|[\s\[\],;=<>~!@])""", line) is not None
+
+    subtable = _TOML_DEP_SUBTABLE.match(line)
+    if subtable is not None:
+        return key in (subtable.group("dq"), subtable.group("sq"), subtable.group("bare"))
+
     if re.match(
         rf"""^\s*(?:"{token}"|'{token}'|{token})(?:\[[^\]]*\])?(?:\.[\w-]+)*\s*[=:]""", line
     ):
         return True
-    # A PEP 508 requirement string inside a TOML array: "name==1.2", "name[extra]>=1",
-    # or a bare "name" element. It must be a complete array element, so a prose
-    # value that happens to contain the word cannot anchor a finding.
+
+    if not _toml_array_element_allowed(line):
+        return False
+    # A PEP 508 requirement string inside a dependency array. Three shapes, all
+    # required: "name==1.2" / "name[extra]>=1"; a complete element followed by , or ];
+    # and a LAST element that is just the quoted name at end of line — which the
+    # first version missed, silently dropping a real last-in-list dependency.
     return (
-        re.search(rf"""["']{token}(?:\[[^\]]*\])?(?:\s*[<>=!~@;]|["']\s*[,,\]])""", line)
+        re.search(
+            # Concatenated, not an f-string: the character class needs a literal `}`.
+            r"""["']""" + token
+            + r"""(?:\[[^\]]*\])?(?:\s*[<>=!~@;]|["']\s*[,\]}])""",
+            line,
+        )
         is not None
+        or re.match(rf"""^\s*["']{token}(?:\[[^\]]*\])?["']\s*(?:#.*)?$""", line) is not None
     )
 
 

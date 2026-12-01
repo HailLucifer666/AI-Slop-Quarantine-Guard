@@ -42,15 +42,29 @@ async def test_an_offline_scan_sends_no_http_request(monkeypatch):
 
     files = {
         "package.json": '{"name": "demo", "dependencies": {"left-pad": "1.0.0"}}',
-        "pyproject.toml": '[project]\nname = "demo"\ndependencies = ["requests==2.32.4"]\n',
+        # A LOOK-ALIKE of a popular package: this is what makes SQG007 ask the
+        # registry for a first-release date, which is the boundary `created_fn`
+        # stubs. Exact popular names (left-pad, requests) short-circuit before that
+        # call, so a test built only from those would never exercise the leak.
+        "requirements.txt": "reqeusts==2.0\n",
         "Cargo.toml": '[package]\nname = "demo"\n\n[dependencies]\nserde = "1"\n',
         "app.py": "x = 1\n",
     }
     overrides = await _offline_overrides()
+    called: list[str] = []
+    offline_created = overrides["created_fn"]
+
+    async def spy_created(ecosystem, name, client=None):
+        called.append(name)
+        return await offline_created(ecosystem, name, client)
+
+    overrides["created_fn"] = spy_created
     result = await run_scan(files, overrides=overrides)
 
+    # The boundary this commit fixes was actually reached, and it did not go live.
+    assert "reqeusts" in called, "SQG007 never consulted created_fn — the test proves nothing"
     # The scan completes and reports honestly that the registry-backed checks could
-    # not conclude — it never silently claims the dependencies are clean.
-    assert result["findings"] is not None
+    # not conclude — it never silently claims the dependencies are clean. An
+    # `errored` rule is a crash, not a pass, so it is excluded explicitly.
     statuses = {r["rule_id"]: r["status"] for r in result["coverage"]["rules"]}
-    assert statuses["SQG001"] in {"partial", "ran", "errored", "timed_out"}, statuses
+    assert statuses["SQG001"] not in {"errored", "timed_out"}, statuses

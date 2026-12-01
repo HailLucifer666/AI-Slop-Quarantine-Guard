@@ -278,13 +278,19 @@ async def run_scan(
         unexamined_by_reason: why those files were not read (ignored_directory,
             memory_budget, file_size_cap, unreadable).
         truncated: True when the memory budget stopped the read.
-        on_progress: optional async callback invoked before each analyzer and once
-            before reporting, with a real {phase, index, total, findings_so_far,
-            files_total} payload — honest phase progress, no invented %/ETA.
-        overrides: replacements for the three network boundaries — ``check_exists``,
-            ``query_batch``, ``fetch_license``. Same injection the analyzers already
-            accept individually, hoisted here so an offline accuracy test can exercise
-            the real detection logic against known answers instead of mocking it away.
+        on_progress: optional async callback invoked as each analyzer FINISHES, and once
+            before reporting, with a real {phase, index, completed, total,
+            findings_so_far, files_total} payload. ``index`` and ``completed`` are both
+            the count of analyzers done so far (1..total); ``phase`` is the rule that
+            just finished, so the order is not fixed. Honest phase progress, no
+            invented %/ETA.
+        overrides: replacements for any of :data:`BOUNDARY_DEFAULTS` — ``check_exists``,
+            ``query_batch``, ``fetch_license``, ``created_fn``. Same injection the
+            analyzers already accept individually, hoisted here so an offline accuracy
+            test can exercise the real detection logic against known answers instead of
+            mocking it away. A boundary omitted here falls back to its LIVE
+            implementation, so a caller that means "offline" must stub all of them
+            (see ``NETWORK_BOUNDARIES``).
 
     Returns:
         {findings: [...], analytics: {...}, coverage: {...}, skipped: [...],
@@ -341,9 +347,6 @@ async def run_scan(
         ),
         "mode": "repo",
     }
-    # Exposed for callers that must stub the same set (cli_scan --offline) and for
-    # the test that keeps the two in step.
-    repo_context["network_boundaries"] = NETWORK_BOUNDARIES
     query_batch = injected["query_batch"]
     fetch_license = injected["fetch_license"]
     fetch4 = _local_fetch_four(files)
@@ -418,8 +421,11 @@ async def run_scan(
     # asyncio.wait(FIRST_COMPLETED) rather than gather, so each finished rule is
     # accounted for — and its findings counted — while the rest are still running.
     # (`asyncio.as_completed` is not portable here: it yields futures on 3.12 and
-    # an async iterator on 3.13, and this project supports both.) Results are
-    # stored by index so the report keeps its deterministic analyzer ordering.
+    # an async iterator on 3.13, and this project supports both.)
+    # Results are stored BY INDEX and `findings` is rebuilt from that list after the
+    # loop: `done` is a SET, so accumulating in completion order would make the
+    # report order nondeterministic between identical scans (dedupe keeps first-seen
+    # order, and the API persists what it is given).
     tasks = {
         asyncio.create_task(_execute_one(idx, phase, rule_id, run)): idx
         for idx, (phase, rule_id, run) in enumerate(analyzers)
@@ -432,18 +438,22 @@ async def run_scan(
             idx = tasks[finished]
             produced, coverage = finished.result()
             ordered[idx] = (produced, coverage)
-            findings += produced
             completed_count += 1
             if on_progress:
                 async with progress_lock:
                     await on_progress({
                         "phase": phases[idx], "index": completed_count,
                         "completed": completed_count, "total": total,
-                        "findings_so_far": len(findings), "files_total": files_total,
+                        "findings_so_far": sum(
+                            len(entry[0]) for entry in ordered if entry is not None
+                        ),
+                        "files_total": files_total,
                     })
 
     for entry in ordered:
         assert entry is not None  # every task is awaited above
+        # Index order, always: the report must not depend on which analyzer finished first.
+        findings += entry[0]
         coverages.append(entry[1])
 
     if on_progress:
