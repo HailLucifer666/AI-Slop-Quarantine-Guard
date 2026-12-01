@@ -6,13 +6,14 @@ a CERTAIN, block-eligible finding. A registry we can't reach is downgraded to a
 HIGH advisory — an outage must never block a PR.
 
 Calibrated for zero false positives: only registry-checkable names from a real
-manifest parse are queried (local/git/url/workspace specs are filtered upstream
-in manifests.py), and a dependency is only considered "new" when its name appears
-on an added diff line.
+manifest parse are queried (local/git/url/workspace/private-registry specs are
+filtered upstream in manifests.py), and a dependency is only considered "new"
+when an added line DECLARES it — not when the line merely mentions its name.
 """
 
 import asyncio
 import re
+import tomllib
 from typing import Awaitable, Callable, Dict, List, Optional
 
 import httpx
@@ -25,10 +26,12 @@ from app.manifests import (
     has_pip_extra_index,
     manifest_ecosystem,
     npmrc_private_scopes,
+    package_json_local_keys,
+    parse_cargo_manifest,
 )
 from app.registries import Existence, check_exists, normalize_pypi
 
-from .base import Confidence, Evidence, Finding
+from .base import Confidence, Evidence, Finding, report_coverage_issue
 from .paths import in_test_path
 
 RULE_ID = "SQG001"
@@ -42,11 +45,69 @@ def _added_lines_by_file(diff: str) -> dict[str, list[tuple[int, str]]]:
     return grouped
 
 
-def _name_present(name: str, added: list[tuple[int, str]]) -> Optional[int]:
-    """Return the first added line number where `name` appears as a whole token."""
-    pattern = re.compile(rf"(?<![\w@/.-]){re.escape(name)}(?![\w.-])")
+def _declares(line: str, key: str, *, fmt: str = "toml") -> bool:
+    """True when ``line`` DECLARES ``key`` as a dependency, rather than mentions it.
+
+    Three grammars, because the manifests have three:
+
+    * ``json`` — the key is quoted and followed by a colon, and may be anywhere on
+      the line: a minified ``{"dependencies": {"helper": "1.0.0"}}`` declares
+      mid-line. Demanding line start silently stopped every such dependency from
+      being reported (caught by tests/test_dependencies.py, 2026-12-02).
+    * ``requirements`` — the name may stand alone: ``sqg-pkg`` with no specifier is
+      a valid requirement (caught by the proof corpus fixture
+      ``hallucinated-dependency``, which went 1/1 -> 0/1 until this branch existed).
+    * ``toml`` — a table key, dotted allowed (``serde.workspace = true``), or a
+      PEP 508 string inside an array (``dependencies = ["requests==2"]``).
+    """
+    token = re.escape(key)
+    if fmt == "json":
+        return re.search(rf'(?:^\s*|[{{,]\s*)"{token}"\s*:', line) is not None
+    if fmt == "requirements":
+        return re.match(rf"""^\s*{token}(?=$|[\s\[\],;=<>~!@])""", line) is not None
+    if re.match(
+        rf"""^\s*(?:"{token}"|'{token}'|{token})(?:\[[^\]]*\])?(?:\.[\w-]+)*\s*[=:]""", line
+    ):
+        return True
+    # A PEP 508 requirement string inside a TOML array: "name==1.2", "name[extra]>=1",
+    # or a bare "name" element. It must be a complete array element, so a prose
+    # value that happens to contain the word cannot anchor a finding.
+    return (
+        re.search(rf"""["']{token}(?:\[[^\]]*\])?(?:\s*[<>=!~@;]|["']\s*[,,\]])""", line)
+        is not None
+    )
+
+
+def _manifest_format(path: str) -> str:
+    """Which declaration grammar this manifest writes."""
+    low = path.lower().replace("\\", "/")
+    if low.endswith(".json"):
+        return "json"
+    base = low.rsplit("/", 1)[-1]
+    if base.startswith("requirements") and base.endswith(".txt"):
+        return "requirements"
+    return "toml"
+
+
+def _name_present(
+    name: str,
+    added: list[tuple[int, str]],
+    *,
+    local_key: Optional[str] = None,
+    fmt: str = "toml",
+) -> Optional[int]:
+    """First added line that DECLARES this dependency, or None.
+
+    Anchoring on a declaration rather than on a whole-token match: scan #42
+    (anomalyco/opencode, 2026-12-02) anchored ``opencode-plugin`` onto
+    ``ts = ["opencode-tui/ts", "opencode-plugin/ts"]`` — a ``[features]`` line
+    that contains the name inside a string and declares nothing. The reported
+    line number then pointed at a line the finding had nothing to do with, which
+    is part of what made a false block look credible.
+    """
+    key = local_key or name
     for line, content in added:
-        if pattern.search(content):
+        if _declares(content, key, fmt=fmt):
             return line
     return None
 
@@ -227,6 +288,38 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
             npmrc_by_dir[directory] = scopes
             return scopes
 
+        cargo_root_by_dir: Dict[str, Optional[str]] = {}
+
+        async def _workspace_root_for(manifest_path: str) -> Optional[str]:
+            """The nearest ancestor manifest that declares ``[workspace]``, or None.
+
+            A cargo workspace root is NOT always the repository root: opencode's
+            lives at ``packages/cli-rs/Cargo.toml``, and scanning for a root
+            ``Cargo.toml`` found nothing — which is why every member's inherited
+            dependency was read as a published crate that 404s (scan #42).
+            Nearest-ancestor-first, cached per directory within a scan.
+            """
+            normalized = manifest_path.replace("\\", "/")
+            directory = normalized.rsplit("/", 1)[0] if "/" in normalized else ""
+            if directory in cargo_root_by_dir:
+                return cargo_root_by_dir[directory]
+            parts = directory.split("/") if directory else []
+            found: Optional[str] = None
+            for depth in range(len(parts), -1, -1):
+                candidate = "/".join(parts[:depth] + ["Cargo.toml"])
+                candidate_content = await fetch_file(candidate)
+                if not candidate_content:
+                    continue
+                try:
+                    parsed = tomllib.loads(candidate_content)
+                except tomllib.TOMLDecodeError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("workspace"), dict):
+                    found = candidate_content
+                    break
+            cargo_root_by_dir[directory] = found
+            return found
+
         for path, added in added_by_file.items():
             ecosystem = manifest_ecosystem(path)
             if ecosystem is None:
@@ -246,10 +339,45 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
 
             seen: set[str] = set()
             to_check: list[tuple[str, int, str]] = []
-            for name in extract_dependency_names(path, content):
+            local_keys: Dict[str, str] = {}
+            if path.replace("\\", "/").rsplit("/", 1)[-1] == "Cargo.toml":
+                # Structural parse, dependency tables only — a workspace member's
+                # `foo.workspace = true` inherits its source from the workspace root,
+                # so that root is the only place that can say whether `foo` is a
+                # published crate or a sibling path. Scan #42 (2026-12-02): all four
+                # of its false CERTAIN blocks were workspace members read as
+                # hallucinated packages, two of them anchored on a `[features]` line.
+                root_content = await _workspace_root_for(path)
+                cargo = parse_cargo_manifest(content, workspace_root=root_content)
+                dep_names = [dep.name for dep in cargo.dependencies]
+                local_keys = {dep.name: dep.local_key for dep in cargo.dependencies}
+                if cargo.unresolved_inherited:
+                    report_coverage_issue(
+                        repo_context, "workspace_inheritance_unresolved",
+                        f"{len(cargo.unresolved_inherited)} workspace-inherited "
+                        f"dependenc{'y' if len(cargo.unresolved_inherited) == 1 else 'ies'} "
+                        f"in {path} could not be resolved against a workspace root, so "
+                        f"no claim is made about them: "
+                        + ", ".join(sorted(cargo.unresolved_inherited)),
+                        (path,),
+                    )
+            else:
+                dep_names = extract_dependency_names(path, content)
+                if ecosystem == "npm":
+                    # `"ts-next": "npm:typescript-next@1"` — the registry answers
+                    # for the target, the file writes the alias. The anchor is
+                    # always the written key.
+                    local_keys = package_json_local_keys(content)
+
+            for name in dep_names:
                 if name in seen:
                     continue
-                line = _name_present(name, added)
+                line = _name_present(
+                    name,
+                    added,
+                    local_key=local_keys.get(name),
+                    fmt=_manifest_format(path),
+                )
                 if line is None:
                     continue  # declared but not touched in this PR
                 seen.add(name)
