@@ -50,11 +50,30 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
     async def no_license_data(_ecosystem, _name, _client=None):
         return None
 
-    return {
+    async def no_registry_age(_ecosystem, _name, _client=None):
+        # Unknown first-release date: SQG007's established-package gate declines to
+        # downgrade rather than inventing an age. Fail-safe, and no HTTP.
+        return None
+
+    stubs: Dict[str, Callable[..., Any]] = {
         "check_exists": unknown_existence,
         "query_batch": no_vuln_data,
         "fetch_license": no_license_data,
+        "created_fn": no_registry_age,
     }
+    # The set comes from scan.py, not from this dict: a boundary added there and not
+    # stubbed here would silently fall back to the LIVE client, which is exactly how
+    # `--offline` used to make HTTP calls (SQG007's registry age, 2026-12-02). Fail
+    # loudly instead.
+    from app.scan import NETWORK_BOUNDARIES
+
+    missing = sorted(set(NETWORK_BOUNDARIES) - set(stubs))
+    if missing:
+        raise RuntimeError(
+            f"offline mode has no stub for network boundary(ies): {missing}. "
+            f"Add one in app.cli_scan._offline_overrides."
+        )
+    return {name: stubs[name] for name in NETWORK_BOUNDARIES}
 
 
 def _print_report(path: str, result: dict, sha: Optional[str], digest: str) -> None:

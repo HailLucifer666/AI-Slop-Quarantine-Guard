@@ -48,6 +48,19 @@ from app.manifests import collect_workspace_names
 
 logger = logging.getLogger("scan")
 
+# Every injectable network boundary a scan accepts, with the live implementation it
+# falls back to. One list, so "stub the network" has a complete, derived definition:
+# `cli_scan --offline` builds its override dict FROM these names, and a caller that
+# omits one gets the live client silently — which is how `--offline` still made
+# HTTP calls in SQG007's registry-age check (2026-12-02).
+BOUNDARY_DEFAULTS: Dict[str, Callable] = {
+    "check_exists": cached_existence,
+    "query_batch": cached_osv_batch,
+    "fetch_license": cached_license,
+    "created_fn": cached_registry_created,
+}
+NETWORK_BOUNDARIES: Tuple[str, ...] = tuple(BOUNDARY_DEFAULTS)
+
 TOP_FILES = 10
 # A single analyzer may never hang a whole scan: cap each at this wall-clock budget.
 # On timeout it contributes no findings and the scan continues (fail-safe).
@@ -283,16 +296,17 @@ async def run_scan(
     }
     diff = ""
     # Cached registry/OSV/license lookups so a big repo doesn't re-hit the network
-    # for the same package (fail-open — see app.cache).
-    check_exists = overrides.get("check_exists", cached_existence)
-    query_batch = overrides.get("query_batch", cached_osv_batch)
-    fetch_license = overrides.get("fetch_license", cached_license)
-    created_fn = overrides.get("created_fn", cached_registry_created)
+    # for the same package (fail-open — see app.cache). `overrides` may replace any
+    # of them; see BOUNDARY_DEFAULTS for the complete set.
+    injected = {
+        name: overrides.get(name, default) for name, default in BOUNDARY_DEFAULTS.items()
+    }
     repo_context = {
         "repo": "", "head_sha": "", "token": "",
-        "fetch_file": _local_fetch_one(files), "check_exists": check_exists,
-        # First-release ages for SQG007's established-package gate (ADR-025).
-        "created_fn": created_fn,
+        "fetch_file": _local_fetch_one(files),
+        # registry existence (SQG001), OSV batch (SQG004), license (SQG005) and
+        # first-release age (SQG007's established-package gate, ADR-025).
+        **injected,
         # Names this repo itself declares (workspace-internal packages) — SQG001
         # downgrades a public-registry 404 for one of these instead of blocking.
         "workspace_names": collect_workspace_names(files),
@@ -304,6 +318,11 @@ async def run_scan(
         ),
         "mode": "repo",
     }
+    # Exposed for callers that must stub the same set (cli_scan --offline) and for
+    # the test that keeps the two in step.
+    repo_context["network_boundaries"] = NETWORK_BOUNDARIES
+    query_batch = injected["query_batch"]
+    fetch_license = injected["fetch_license"]
     fetch4 = _local_fetch_four(files)
 
     # (phase label, rule id, thunk) — keep the analyzer order stable; the index is
