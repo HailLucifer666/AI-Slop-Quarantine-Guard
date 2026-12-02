@@ -38,6 +38,9 @@ dev = [
     "jsonschema>=4.21",
 ]
 
+[project.scripts]
+sqg = "app.cli:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 

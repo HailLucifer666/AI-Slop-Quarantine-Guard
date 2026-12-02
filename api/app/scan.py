@@ -15,7 +15,22 @@ import logging
 import time
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
-from app.analyzers.base import Confidence, CoverageIssue, Finding, finalize
+from app.analyzers.base import (
+    REMEDIATION_GUIDANCE,
+    RULE_VERSION,
+    Advisory,
+    Confidence,
+    CoverageIssue,
+    Evidence,
+    EvidenceStrength,
+    Finding,
+    IntroducedState,
+    Remediation,
+    VerificationState,
+    VerificationTier,
+    Witness,
+    finalize,
+)
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.ast_ctx import BoundedAstCache
 from app.analyzers.licenses import check_licenses
@@ -185,6 +200,100 @@ def finding_to_dict(f: Finding) -> dict:
             "context_after": f.evidence.context_after,
         },
     }
+
+
+def finding_from_dict(payload: dict) -> Finding:
+    """Rebuild a Finding from :func:`finding_to_dict` output.
+
+    The CLI needs it because ``run_scan`` returns serialized findings but the gate
+    reasons over objects (tier, witness, source_engine). Kept next to the serializer so
+    the two cannot drift: ``test_a_serialized_finding_round_trips_every_axis`` asserts
+    ``to_dict(from_dict(to_dict(f))) == to_dict(f)`` for a finding carrying every field.
+
+    Unknown or missing axis values fall back to the FAIL-SAFE default, never to the
+    strong one: a row stored before RULE_VERSION 3.0 has no tier, and reading it as
+    HEURISTIC is what "no witness, no proof" means.
+    """
+    def _enum(cls, value, default):
+        try:
+            return cls(value)
+        except (TypeError, ValueError):
+            return default
+
+    evidence = payload.get("evidence") or {}
+    witness = payload.get("witness")
+    remediation = payload.get("remediation")
+    advisories = [
+        Advisory(id=str(a["id"]), url=str(a["url"]))
+        for a in (payload.get("advisories") or [])
+        if isinstance(a, dict) and a.get("id") and a.get("url")
+    ]
+    return Finding(
+        category=str(payload.get("category") or "unknown"),
+        confidence=_enum(Confidence, payload.get("confidence"), Confidence.MEDIUM),
+        block_eligible=bool(payload.get("block_eligible")),
+        file_path=str(payload.get("file_path") or ""),
+        line_start=int(payload.get("line_start") or 1),
+        line_end=int(payload.get("line_end") or payload.get("line_start") or 1),
+        message=str(payload.get("message") or ""),
+        evidence=Evidence(
+            snippet=str(evidence.get("snippet") or ""),
+            context_before=[str(x) for x in (evidence.get("context_before") or [])],
+            context_after=[str(x) for x in (evidence.get("context_after") or [])],
+        ),
+        tool=str(payload.get("tool") or ""),
+        rule_id=str(payload.get("rule_id") or "unknown"),
+        fix_suggestion=payload.get("fix_suggestion"),
+        analyzer_version=str(payload.get("analyzer_version") or "0.1"),
+        rule_version=str(payload.get("rule_version") or RULE_VERSION),
+        tool_version=str(payload.get("tool_version") or ""),
+        evidence_hash=str(payload.get("evidence_hash") or ""),
+        cwe=[str(x) for x in (payload.get("cwe") or [])],
+        advisories=advisories,
+        severity=payload.get("severity"),
+        cvss_score=payload.get("cvss_score"),
+        cvss_vector=payload.get("cvss_vector"),
+        fix_versions=[str(x) for x in (payload.get("fix_versions") or [])],
+        remediation=(
+            Remediation(
+                kind=str(remediation.get("kind") or REMEDIATION_GUIDANCE),
+                text=str(remediation.get("text") or ""),
+                suggested_replacement=remediation.get("suggested_replacement"),
+                basis=str(remediation.get("basis") or ""),
+            )
+            if isinstance(remediation, dict)
+            else None
+        ),
+        rule_url=str(payload.get("rule_url") or ""),
+        fingerprint=str(payload.get("fingerprint") or ""),
+        tier=_enum(VerificationTier, payload.get("tier"), VerificationTier.HEURISTIC),
+        evidence_strength=_enum(
+            EvidenceStrength, payload.get("evidence_strength"), EvidenceStrength.HEURISTIC
+        ),
+        verification_state=_enum(
+            VerificationState, payload.get("verification_state"), VerificationState.NOT_RUN
+        ),
+        introduced_state=_enum(
+            IntroducedState, payload.get("introduced_state"), IntroducedState.UNKNOWN
+        ),
+        context_engine=str(payload.get("context_engine") or ""),
+        witness=(
+            Witness(
+                kind=str(witness.get("kind") or ""),
+                authority=str(witness.get("authority") or ""),
+                observed=str(witness.get("observed") or ""),
+                digest=str(witness.get("digest") or ""),
+            )
+            if isinstance(witness, dict)
+            else None
+        ),
+        counterevidence=[str(x) for x in (payload.get("counterevidence") or [])],
+        limitations=[str(x) for x in (payload.get("limitations") or [])],
+        source_engine=str(payload.get("source_engine") or "sqg"),
+        occurrence_id=str(payload.get("occurrence_id") or ""),
+        group_key=str(payload.get("group_key") or ""),
+        input_class=str(payload.get("input_class") or ""),
+    )
 
 
 def aggregate(
