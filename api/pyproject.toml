@@ -39,7 +39,7 @@ dev = [
 ]
 
 [project.scripts]
-sqg = "app.cli:main"
+sqg = "app.cli_entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

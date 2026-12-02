@@ -32,6 +32,21 @@ def test_production_with_both_secrets_set_is_valid():
     assert s.environment == "production"
 
 
+def test_the_cli_process_is_not_the_server_and_skips_only_its_secret_rule():
+    """`sqg` serves no webhooks and no scan API, so the server rule does not describe it.
+
+    Set by app/cli_entry.py before app.config is imported; the API and worker entry
+    points never set it. Without this, a bare `sqg scan` on a developer machine died
+    at import with "GITHUB_WEBHOOK_SECRET must be a real secret", which is a server
+    requirement leaking into a local tool.
+    """
+    s = Settings(
+        environment="production", sqg_cli=True,
+        github_webhook_secret="", api_key="",
+    )
+    assert s.sqg_cli is True
+
+
 def test_production_rejects_a_published_placeholder_webhook_secret():
     """`dev_secret` ships in docker-compose; anyone who reads the repo knows it."""
     with pytest.raises(ValidationError, match="GITHUB_WEBHOOK_SECRET"):

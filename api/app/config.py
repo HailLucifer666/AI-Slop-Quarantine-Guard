@@ -77,6 +77,13 @@ class Settings(BaseSettings):
     # production — and a miss meant forgeable webhooks, an open scan API, and
     # local-folder scans, all silently. You opt IN to development (.env.example does).
     environment: str = "production"
+    # Set ONLY by the `sqg` console entry point (app/cli_entry.py), before app.config
+    # is imported. A CLI process accepts no webhooks and serves no scan API, so the
+    # server-secret requirement below does not describe it. This is not a new bypass
+    # class: an operator can already turn the guard off with ENVIRONMENT=development;
+    # this flag only lets a process that genuinely is not the server say so. The API
+    # and worker entry points never set it.
+    sqg_cli: bool = False
     dashboard_url: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     llm_base_url: str = "https://integrate.api.nvidia.com/v1"
@@ -132,7 +139,7 @@ class Settings(BaseSettings):
         API_KEY leaves scan creation/reads open to anyone. Both are fine in
         development/demo (the default), never outside it.
         """
-        if self.environment != "development":
+        if self.environment != "development" and not self.sqg_cli:
             if not _is_real_secret(self.github_webhook_secret):
                 raise ValueError(
                     "GITHUB_WEBHOOK_SECRET must be a real secret outside development "
