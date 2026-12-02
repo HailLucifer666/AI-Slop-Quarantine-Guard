@@ -17,3 +17,16 @@ repos:
         args: [--fix]
       - id: ruff-format
         files: ^api/
+
+  # Diff-scoped self-scan. MANUAL on purpose: on the default stage every existing
+  # TODO in the tree would fail every commit. Run it with:
+  #   pre-commit run sqg --hook-stage manual
+  - repo: local
+    hooks:
+      - id: sqg
+        name: AI Slop Quarantine Guard (staged diff)
+        entry: sqg pr --staged --profile pr_advisory --format text
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
