@@ -93,16 +93,20 @@ def apply_block_eligibility(findings: List[Finding]) -> List[Finding]:
 
 
 def dedupe_findings(findings: List[Finding]) -> List[Finding]:
-    """Collapse findings that share ``(file_path, line_start, rule_id)``.
+    """Collapse findings that share ``(source_engine, rule_id, file, line)``.
 
     Two analyzer passes (or a PR diff overlapping a manifest) can surface the same
     rule on the same line twice; keep the highest-confidence copy. First-seen order
     is preserved so the summary stays stable.
+
+    ``source_engine`` is part of the key so an imported SARIF document that names a
+    native rule id cannot delete our own finding on that line — the two are different
+    claims from different engines and both must survive.
     """
     best: dict[tuple, Finding] = {}
     order: list[tuple] = []
     for f in findings:
-        key = (f.file_path, f.line_start, f.rule_id)
+        key = (f.source_engine, f.file_path, f.line_start, f.rule_id)
         current = best.get(key)
         if current is None:
             best[key] = f

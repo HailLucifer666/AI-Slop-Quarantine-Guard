@@ -33,6 +33,9 @@ dev = [
     "pytest>=7.4.3",
     "pytest-asyncio>=0.21.1",
     "ruff>=0.1.6",
+    # The SARIF exporter is validated against the real OASIS schema in tests.
+    # A hand-written "shape check" would validate our assumptions, not the spec.
+    "jsonschema>=4.21",
 ]
 
 [tool.hatch.build.targets.wheel]
