@@ -1,8 +1,10 @@
 # Gate G3 — SQG011 measured
 
-Run: **2026-12-03**, `api/scripts/spike_sqg011.py`, network available, wheels verified
-against PyPI's SHA-256 and cached content-addressed. Raw output:
-`g3-results4.json` (per-repo commit SHAs included in the run log).
+Run: **2026-12-03** (first measurement) and **2026-12-04** (re-run on the branch that
+ships — see "Re-run on `HEAD`" below), `api/scripts/spike_sqg011.py`, network available,
+wheels verified against PyPI's SHA-256 and cached content-addressed. The 2026-12-04 raw
+output is committed under `docs/g3/`; the 2026-12-03 run's raw file (`g3-results4.json`)
+was never committed, which is why the re-run now writes its output into the repository.
 
 The point of this document is that **a number appears here only if it was observed**.
 Every repo below was shallow-cloned at the commit named, ingested with the product's own
@@ -43,6 +45,80 @@ printed by the spike.
 
 The two unavailable wheels are both `playwright==1.65.2`, refused by the 25 MB cap with
 the code `sqg011_wheel_too_large`. That is a refusal, not an error, and it is disclosed.
+
+## Re-run on `HEAD` — 2026-12-04
+
+Same script, same ten repositories, run again on the branch that carries the decision-unit
+corpus and the hosted-mode wiring (`f25b493` plus the 2026-12-04 commits). This is a
+SECOND measurement, not a replacement for the first — and it is the one the shipped code
+must be judged on.
+
+Raw output, committed so the numbers below are checkable:
+`docs/g3/run-2026-12-04-before-fix.json` and `docs/g3/run-2026-12-04-after-fix.json`.
+
+| # | Threshold | Re-run measured | Verdict |
+|---|---|---|---|
+| 1 | ≥ 90% static import resolution to the locked version | **167/181 pinned roots = 92.3%** | PASS |
+| 2 | ≥ 95% clean wheel surface extraction | **169/171 wheels = 98.8%** | PASS |
+| 3 | 0 false accusations on real call sites | **0 findings on 7,734 judged call sites** (after the fix below) | PASS |
+| 4 | Synthetic corpus detection | **16/16 hallucinations, 0/4 false positives** | PASS |
+
+| Repository | Commit | Python files | Roots resolved (pinned) | Wheels loaded | Judged calls | Findings |
+|---|---|---|---|---|---|---|
+| pydantic/pydantic | `10737eebc71a` | 3165 | 25 (32) | 25/25 | 2744 | 0 |
+| fastapi/fastapi | `8e36534d99c0` | 1233 | 23 (27) | 24/25 | 710 | 0 |
+| encode/starlette | `3b1f01ec1e19` | 84 | 11 (11) | 11/11 | 125 | 0 |
+| encode/httpx | `e347fb5e93b9` | 60 | 6 (6) | 6/6 | 26 | 0 |
+| tiangolo/typer | `ee53314c1a83` | 643 | 11 (11) | 11/11 | 199 | 0 |
+| tiangolo/sqlmodel | `e5a260f87a65` | 335 | 17 (17) | 17/17 | 280 | 0 |
+| pallets/flask | `49943b5a9441` | 83 | 12 (12) | 12/12 | 39 | 0 |
+| pytest-dev/pytest | `f0b067d1921a` | 282 | 20 (20) | 20/20 | 33 | 0 |
+| python-poetry/poetry | `3cc663a73852` | 412 | 19 (19) | 19/19 | 342 | 0 |
+| openai/openai-python | `43b6ff60b275` | 2585 | 23 (26) | 24/25 | 3236 | 0 |
+| **Total** | | **8,882** | **167 (181)** | **169/171** | **7,734** | **0** |
+
+### What the re-run found: a third false-positive class
+
+The FIRST pass of the re-run measured **14 findings**, every one in `openai/openai-python`:
+
+```
+'total' is not a keyword argument of 'TypedDict' in typing-extensions==4.16.0
+    (pinned in uv.lock); the call raises TypeError
+```
+
+All fourteen were valid calls of the form `TypedDict("Name", {...}, total=False)`. **This
+is not a regression from the v2 fixes** — that repository moved from `089541c9a7ae` to
+`43b6ff60b275` between the two runs and introduced this usage. The threshold was breached
+by new upstream code, and the plan's rule applies the same way: fix the rule, never the
+threshold.
+
+**The mechanism.** `typing_extensions` ships the two TypedDict implementations by version
+conditional. The extracted surface recorded `TypedDict` as a MODULE-LEVEL FUNCTION with
+signature `(self, args)` — an extraction artefact: the extractor captured a metaclass
+hook, not the object the caller invokes. At the call site, `TypedDict(...)` dispatches to
+the metaclass `__call__`, which accepts `total`. Judging the call against the captured
+signature therefore compared the caller against a signature that belongs to something
+else, and reported a TypeError that cannot occur.
+
+**The fix (`app/analyzers/sdk_hallucinations.py::_signature_for`).** A module-level
+function cannot take `self` first. When the surface says it does, the signature is not the
+call site's signature, so the keyword check is refused and disclosed as a CoverageIssue
+(`sqg011_method_shaped_signature`) rather than asserted. The condition is a property of
+the SURFACE, not a list of libraries — any extraction artefact of this shape is refused,
+and a future `typing`-like special form needs no new entry.
+
+**The evidence it is precise, not a blanket amnesty.** Judged calls on that repository went
+**3,250 → 3,236**: exactly the fourteen accused calls left the judged set, and no other
+repository's judged-call count changed. Two corpus fixtures pin the behaviour —
+`sdk-method-shaped-signature` must stay silent, and `sdk-invented-function-kwarg` proves an
+ordinary module function is still judged (it must fire). A rule that refused every function
+call would pass the first and fail the second.
+
+### What this re-run does NOT change
+
+The promotion decision below still stands: SQG011 remains non-blocking, because a
+0-finding run on ten healthy repositories is precision evidence, not recall evidence, and
+no stratum in the calibration ledger is near the Wilson-95 sample floor.
 
 ## The two false-positive classes this gate found — and fixed
 
