@@ -291,6 +291,22 @@ def test_an_invisible_target_module_is_not_accused():
     assert findings == []
 
 
+def test_a_definition_under_type_checking_is_still_declared():
+    """The name is bound for type checkers and often re-exported; absence there is
+    not a fact about this module. The old shape reader only looked at plain
+    module-level statements and would have accused this import."""
+    findings = _run(check_local_imports, {
+        "pkg/__init__.py": (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from ._types import Config as Config\n"
+        ),
+        "pkg/_types.py": "class Config: ...\n",
+        "pkg/mod.py": "from pkg import Config\n",
+    })
+    assert findings == []
+
+
 def test_a_namespace_module_is_refused():
     findings = _run(check_local_imports, {
         "pkg/__init__.py": (

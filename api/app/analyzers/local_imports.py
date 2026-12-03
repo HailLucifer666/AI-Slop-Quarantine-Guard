@@ -84,9 +84,16 @@ def _callee_name(node: ast.AST) -> str:
 
 
 def _shape(tree: ast.Module) -> _Module:
-    """Names this module binds, and whether its namespace is closed and enumerable."""
+    """Names this module binds, and whether its namespace is closed and enumerable.
+
+    Walks the WHOLE tree rather than `tree.body`. A definition under
+    `if TYPE_CHECKING:` or a version-conditional block still binds the name at import
+    time for the cases that matter, and a nested function's local name is harmless to
+    count: over-collection can only SUPPRESS a finding here, which is the safe
+    direction for a rule whose claim is "nothing declares this".
+    """
     surface = _Module()
-    for statement in tree.body:
+    for statement in ast.walk(tree):
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
             surface.names.add(statement.name)
             if statement.name == "__getattr__":
