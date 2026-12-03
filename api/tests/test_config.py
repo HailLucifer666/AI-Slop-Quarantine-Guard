@@ -47,6 +47,20 @@ def test_the_cli_process_is_not_the_server_and_skips_only_its_secret_rule():
     assert s.sqg_cli is True
 
 
+def test_a_server_entry_point_refuses_an_inherited_cli_marker(monkeypatch):
+    """SQG_CLI skips both server-secret requirements; a server must not run with it."""
+    from app.config import assert_server_entrypoint, settings
+
+    monkeypatch.setattr(settings, "sqg_cli", True)
+    with pytest.raises(RuntimeError, match="SQG_CLI"):
+        assert_server_entrypoint("the API")
+    with pytest.raises(RuntimeError, match="the worker"):
+        assert_server_entrypoint("the worker")
+
+    monkeypatch.setattr(settings, "sqg_cli", False)
+    assert_server_entrypoint("the API")  # no raise
+
+
 def test_production_rejects_a_published_placeholder_webhook_secret():
     """`dev_secret` ships in docker-compose; anyone who reads the repo knows it."""
     with pytest.raises(ValidationError, match="GITHUB_WEBHOOK_SECRET"):

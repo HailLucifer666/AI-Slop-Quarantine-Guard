@@ -44,7 +44,7 @@ from app.calibration import CalibrationConfig, CalibrationLedger, is_block_eligi
 from app.checks import apply_block_eligibility, dedupe_findings
 from app.coverage import CAPABILITIES, RAN, RuleCoverage, summarize
 from app.gate import GateInput, PolicyProfile, Verdict, decide
-from app.scan import finding_to_dict
+from app.scan import finding_from_dict, finding_to_dict
 from app.sarif import SARIF_SCHEMA_URI, build_sarif, import_sarif, merge_external_findings
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[1] / "app" / "_schemas" / "sarif-2.1.0.json"
@@ -214,12 +214,45 @@ def test_a_result_with_an_imported_finding_still_validates():
 
 # --- import ------------------------------------------------------------------------
 
+def test_a_document_naming_itself_sqg_stays_in_the_external_lane():
+    """A tool may call itself anything, including our name.
+
+    Without the import prefix, `source_engine == "sqg"` put the finding in the native
+    lane: the CLI's JSON and the re-exported SARIF then said our engine made a claim
+    it never saw (independent review, 2026-12-03).
+    """
+    imported = import_sarif(_sarif_doc(_sarif_result(), tool="sqg"))
+    assert imported[0].source_engine != "sqg"
+    assert imported[0].tier is VerificationTier.EXTERNAL_ADVISORY
+
+    result = _result()
+    result["findings"] = []
+    result["external_findings"] = [finding_to_dict(f) for f in imported]
+    from app.cli import gate_result
+
+    gate_result(
+        result, profile=PolicyProfile.PR_ADVISORY,
+        calibration=CalibrationConfig(), ledger=CalibrationLedger(),
+    )
+    assert result["findings"] == [], "a self-named document must not enter the native lane"
+    assert result["external_findings"], "it must still be reported, as external"
+
+
+def test_a_deserialized_row_with_no_source_engine_is_not_native():
+    """An empty engine is unknown, not ours — fail-safe is the external lane."""
+    payload = finding_to_dict(finalize([_finding()])[0])
+    payload.pop("source_engine")
+    assert finding_from_dict(payload).source_engine == "unknown"
+
+
 def test_import_maps_an_external_result_to_external_advisory():
     findings = import_sarif(_sarif_doc(_sarif_result()))
     assert len(findings) == 1
     f = findings[0]
     assert f.tier is VerificationTier.EXTERNAL_ADVISORY
-    assert f.source_engine == "gitleaks"
+    assert f.source_engine == "sarif:gitleaks", (
+        "the prefix makes the external lane unforgeable by the document's own name"
+    )
     assert f.tool == "gitleaks"
     assert f.tool_version == "8.18.0"
     assert f.confidence is Confidence.HIGH

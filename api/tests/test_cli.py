@@ -93,6 +93,29 @@ def _result(findings, external=(), coverage=None) -> dict:
     }
 
 
+# --- the pre-commit wrapper ---------------------------------------------------------
+
+def test_the_hook_wrapper_reports_findings_without_failing_the_commit(monkeypatch):
+    import app.hook as hook
+
+    seen = []
+
+    def fake_cli(argv):
+        seen.append(argv)
+        return 1  # FLAGGED: findings exist
+
+    monkeypatch.setattr(hook, "cli_main", fake_cli)
+    assert hook.main([]) == 0, "a TODO must not red a commit"
+    assert seen[0][:2] == ["pr", "--staged"]
+
+    for code in (0, 2):
+        monkeypatch.setattr(hook, "cli_main", lambda _argv, c=code: c)
+        assert hook.main([]) == 0
+
+    monkeypatch.setattr(hook, "cli_main", lambda _argv: 3)
+    assert hook.main([]) == 3, "the tool itself failing must still stop the commit"
+
+
 # --- serialization round trip -------------------------------------------------------
 
 def test_pr_runners_cover_every_capability():
@@ -254,6 +277,93 @@ def test_an_unknown_rule_is_operational(tmp_path, capsys):
     code = cli.main(["scan", str(repo), "--offline", "--rules", "SQG999"])
     assert code == cli.EXIT_OPERATIONAL
     assert "SQG999" in capsys.readouterr().err
+
+
+def test_an_explicit_missing_metrics_file_is_operational(tmp_path, capsys):
+    repo = _write(tmp_path / "r", {"app.py": "x = 1\n"})
+    code = cli.main(["scan", str(repo), "--offline",
+                     "--metrics", str(tmp_path / "nope.json")])
+    assert code == cli.EXIT_OPERATIONAL, "a typo must not read as 'nothing to block'"
+    assert "calibration metrics not found" in capsys.readouterr().err
+
+
+def test_a_missing_default_ledger_still_scans(tmp_path, monkeypatch, capsys):
+    repo = _write(tmp_path / "r", {"app.py": "x = 1\n"})
+    monkeypatch.setattr(cli, "_default_metrics_path", lambda: str(tmp_path / "nope.json"))
+    code = cli.main(["scan", str(repo), "--offline"])
+    assert code == cli.EXIT_CLEAN, "an uncalibrated checkout must still scan"
+    assert "no calibration metrics" in capsys.readouterr().err
+
+
+def test_an_internal_crash_exits_three_not_one(tmp_path, monkeypatch, capsys):
+    repo = _write(tmp_path, {"app.py": "x = 1\n"})
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("analyzer returned the wrong shape")
+
+    monkeypatch.setattr(cli, "run_scan", boom)
+    code = cli.main(["scan", str(repo), "--offline"])
+    assert code == cli.EXIT_OPERATIONAL, (
+        "exit 1 means FLAGGED; a tool crash must never impersonate a finding"
+    )
+    err = capsys.readouterr().err
+    assert "internal error" in err and "wrong shape" in err
+
+
+def test_a_bidi_override_in_repo_text_is_stripped_from_the_report(tmp_path, capsys):
+    repo = _write(tmp_path, {"app.py": "# TODO: hide \u202e text\n"})
+    cli.main(["scan", str(repo), "--offline"])
+    out = capsys.readouterr().out
+    assert "\u202e" not in out
+    assert "SQG003" in out
+
+
+def test_verdict_file_records_the_verdict_and_exit(tmp_path, capsys):
+    repo = _write(tmp_path, {"app.py": "# TODO: implement\n"})
+    target = tmp_path / "verdict.json"
+    cli.main(["scan", str(repo), "--offline", "--verdict-file", str(target)])
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload["verdict"] == "FLAGGED"
+    assert payload["exit_code"] == 1
+    assert payload["profile"] == "pr_advisory"
+
+
+def test_verdict_file_can_represent_blocked(tmp_path):
+    target = tmp_path / "verdict.json"
+    cli._write_verdict(str(target), {"verdict": "BLOCKED", "exit_code": 1,
+                                     "profile": "strict_ci"})
+    assert json.loads(target.read_text(encoding="utf-8"))["verdict"] == "BLOCKED", (
+        "exit 1 alone cannot distinguish BLOCKED from FLAGGED"
+    )
+
+
+def test_sarif_ingest_caps_file_size(tmp_path, monkeypatch, capsys):
+    repo = _write(tmp_path / "r", {"app.py": "x = 1\n"})
+    sarif = tmp_path / "g.sarif"
+    sarif.write_text(json.dumps({"version": "2.1.0", "runs": []}), encoding="utf-8")
+    monkeypatch.setattr(cli, "_MAX_SARIF_BYTES", 1)
+    code = cli.main(["scan", str(repo), "--offline", "--ingest-sarif", str(sarif)])
+    assert code == cli.EXIT_OPERATIONAL
+    assert "limit" in capsys.readouterr().err
+
+
+def test_sarif_ingest_caps_the_result_count(tmp_path, monkeypatch, capsys):
+    repo = _write(tmp_path / "r", {"app.py": "x = 1\n"})
+    sarif = tmp_path / "g.sarif"
+    sarif.write_text(json.dumps({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "gitleaks"}},
+            "results": [{"ruleId": "r", "message": {"text": "m"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "app.py"},
+                             "region": {"startLine": 1}}}]}],
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli, "_MAX_SARIF_RESULTS", 0)
+    code = cli.main(["scan", str(repo), "--offline", "--ingest-sarif", str(sarif)])
+    assert code == cli.EXIT_OPERATIONAL
+    assert "SARIF results" in capsys.readouterr().err
 
 
 def test_a_bad_flag_exits_three_not_two(tmp_path, capsys):
@@ -491,3 +601,20 @@ def test_scoreboard_strict_without_a_baseline_is_operational(monkeypatch, capsys
     code = cli.main(["scoreboard", "--strict"])
     assert code == cli.EXIT_OPERATIONAL
     assert "baseline" in capsys.readouterr().err.lower()
+
+
+def test_scoreboard_write_metrics_emits_a_usable_baseline(monkeypatch, tmp_path, capsys):
+    board = _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1}))
+
+    async def fake_score_corpus():
+        return board
+
+    monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
+    target = tmp_path / "metrics.json"
+    code = cli.main(["scoreboard", "--write-metrics", str(target)])
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert code == cli.EXIT_CLEAN
+    assert payload["strata"][0]["precision"] == 1.0, (
+        "regressions() reads precision; a baseline without it silently weakens the check"
+    )
+    assert "73/73" in payload["note"]

@@ -42,7 +42,7 @@ inputs:
 
 outputs:
   verdict:
-    description: CLEAN | FLAGGED | UNVERIFIED | ERROR
+    description: CLEAN | FLAGGED | BLOCKED | UNVERIFIED | ERROR
     value: ${{ steps.scan.outputs.verdict }}
   exit-code:
     description: The sqg exit contract value (0 clean, 1 policy failure, 2 unverified, 3 operational)
@@ -84,8 +84,10 @@ runs:
         set +e
         sqg pr --base "$SQG_BASE" --head "$SQG_HEAD" \
           --profile "$SQG_PROFILE" \
+          --metrics "$GITHUB_ACTION_PATH/api/corpus/baseline_metrics.json" \
           --format sarif --output sqg.sarif \
-          --receipt sqg-receipt.md
+          --receipt sqg-receipt.md \
+          --verdict-file sqg-verdict.json
         code=$?
         case "$code" in
           0) verdict=CLEAN ;;
@@ -93,17 +95,31 @@ runs:
           2) verdict=UNVERIFIED ;;
           *) verdict=ERROR ;;
         esac
+        # The exit code cannot distinguish BLOCKED from FLAGGED; the CLI's own
+        # verdict can. When the file exists it is authoritative.
+        if [ -f sqg-verdict.json ]; then
+          verdict=$(python -c "import json;print(json.load(open('sqg-verdict.json'))['verdict'])" 2>/dev/null || echo ERROR)
+          code=$(python -c "import json;print(json.load(open('sqg-verdict.json'))['exit_code'])" 2>/dev/null || echo 3)
+        fi
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
         echo "sqg: $verdict (exit $code)"
 
     - name: Upload SARIF
-      if: inputs.upload-sarif == 'true'
+      id: upload
+      if: inputs.upload-sarif == 'true' && hashFiles('sqg.sarif') != ''
       uses: github/codeql-action/upload-sarif@v3
       continue-on-error: true
       with:
         sarif_file: sqg.sarif
         category: sqg
+
+    - name: Warn if the SARIF upload failed
+      if: steps.upload.outcome == 'failure'
+      shell: bash
+      run: >-
+        echo "::warning::sqg: SARIF upload failed - is 'security-events: write'
+        granted to this job? The scan result is unaffected."
 
     - name: Post or update the PR receipt
       if: inputs.comment == 'true' && github.event_name == 'pull_request'

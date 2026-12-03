@@ -79,10 +79,11 @@ class Settings(BaseSettings):
     environment: str = "production"
     # Set ONLY by the `sqg` console entry point (app/cli_entry.py), before app.config
     # is imported. A CLI process accepts no webhooks and serves no scan API, so the
-    # server-secret requirement below does not describe it. This is not a new bypass
-    # class: an operator can already turn the guard off with ENVIRONMENT=development;
-    # this flag only lets a process that genuinely is not the server say so. The API
-    # and worker entry points never set it.
+    # server-only requirements below (webhook secret AND API key) do not describe it.
+    # This is not a new bypass class: an operator can already turn the guard off with
+    # ENVIRONMENT=development; this flag only lets a process that genuinely is not the
+    # server say so. main.py and worker.run_worker call assert_server_entrypoint() and
+    # refuse to start if the flag was inherited from a shared environment.
     sqg_cli: bool = False
     dashboard_url: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
@@ -154,3 +155,20 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def assert_server_entrypoint(entrypoint: str) -> None:
+    """Refuse to run the API or worker with the CLI's marker set.
+
+    ``sqg_cli`` skips the two server-secret requirements, which is correct only for a
+    process that accepts no webhooks and serves no scans. A shared environment
+    (docker-compose env_file, a Kubernetes ConfigMap, an exported shell variable) can
+    hand ``SQG_CLI=1`` to a server too; this turns that inheritance into a startup
+    failure instead of a silently forgeable webhook and an open scan API.
+    """
+    if settings.sqg_cli:
+        raise RuntimeError(
+            f"SQG_CLI=1 is set but {entrypoint} is a server entry point. That marker "
+            "belongs to the local sqg CLI and must not be present in a server's "
+            "environment; unset it before starting the API or worker."
+        )

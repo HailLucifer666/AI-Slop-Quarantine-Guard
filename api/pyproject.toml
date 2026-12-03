@@ -40,6 +40,7 @@ dev = [
 
 [project.scripts]
 sqg = "app.cli_entry:main"
+sqg-hook = "app.hook_entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

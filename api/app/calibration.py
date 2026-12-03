@@ -9,7 +9,8 @@ Why a lower confidence bound instead of a point ratio: 19 correct in 20 samples 
 95% by point estimate and tells you almost nothing. The Wilson 95% lower bound for
 19/20 is 0.76 — the true precision could easily be far below the promise. Requiring
 the LCB to clear 0.95 means a stratum needs roughly 73 consecutive correct decisions
-before it may block (73/73 → 0.951), which is the point: blocking is earned slowly
+before it may block (73/73 → 0.9500, a 6e-6 margin — the floor is a minimum, not a
+target), which is the point: blocking is earned slowly
 and lost quickly.
 
 Consequences, stated plainly:

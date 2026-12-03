@@ -35,7 +35,7 @@ from app.checks import (
     format_check_run_summary,
     would_block_findings,
 )
-from app.config import settings
+from app.config import assert_server_entrypoint, settings
 from app.coverage import (
     CAPABILITIES,
     ERRORED,
@@ -635,6 +635,7 @@ async def run_worker() -> None:
     # Create/migrate the schema before touching any table. The API normally starts
     # first, but a worker-only start (run_worker_supervised.bat, a container with one
     # process per worker) previously found no tables at all and failed every job.
+    assert_server_entrypoint("the worker")
     await init_db()
 
     await _recover_startup_state()

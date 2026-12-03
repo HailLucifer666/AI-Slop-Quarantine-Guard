@@ -289,7 +289,7 @@ def finding_from_dict(payload: dict) -> Finding:
         ),
         counterevidence=[str(x) for x in (payload.get("counterevidence") or [])],
         limitations=[str(x) for x in (payload.get("limitations") or [])],
-        source_engine=str(payload.get("source_engine") or "sqg"),
+        source_engine=str(payload.get("source_engine") or "unknown"),
         occurrence_id=str(payload.get("occurrence_id") or ""),
         group_key=str(payload.get("group_key") or ""),
         input_class=str(payload.get("input_class") or ""),

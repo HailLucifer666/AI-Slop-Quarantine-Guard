@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import settings
+from app.config import assert_server_entrypoint, settings
 from app.db.session import init_db
 from app.health_router import router as health_router
 from app.queue import already_seen, enqueue_webhook_delivery, ping_redis, release_delivery
@@ -33,6 +33,10 @@ from app.store import reconcile_stale_scans
 configure_redacting_logging()
 
 logger = logging.getLogger(__name__)
+
+# The CLI marker skips server-secret requirements; a server that inherited it must
+# not start. Failing here is the difference between a refused deploy and an open API.
+assert_server_entrypoint("the API")
 
 # The cap exists so an unauthenticated request cannot make the API buffer a multi-GB
 # body before the signature check even runs. It is set to GitHub's own documented

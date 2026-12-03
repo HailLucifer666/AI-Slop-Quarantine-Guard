@@ -62,16 +62,26 @@ def test_the_scan_runs_sqg_pr_and_precedes_the_upload():
     assert names.index("Scan the change") < names.index("Upload SARIF")
     scan = _by_name(action, "Scan the change")
     assert "sqg pr" in scan["run"]
+    assert '--metrics "$GITHUB_ACTION_PATH/api/corpus/baseline_metrics.json"' in scan["run"], (
+        "the wheel does not package api/corpus; without this path strict_ci can never block"
+    )
+    assert "--verdict-file sqg-verdict.json" in scan["run"]
     assert action["inputs"]["profile"]["default"] == "pr_advisory"
+    assert "BLOCKED" in action["outputs"]["verdict"]["description"]
 
 
 def test_the_scan_step_cannot_skip_the_sarif_upload():
-    scan = _by_name(_load("action.yml"), "Scan the change")
+    action = _load("action.yml")
+    scan = _by_name(action, "Scan the change")
     assert scan.get("continue-on-error") is True, (
         "a failing scan step would skip upload + receipt, which is where the detail is"
     )
-    upload = _by_name(_load("action.yml"), "Upload SARIF")
+    upload = _by_name(action, "Upload SARIF")
     assert upload["uses"].startswith("github/codeql-action/upload-sarif@")
+    assert "hashFiles('sqg.sarif')" in upload["if"], (
+        "exit 3 writes no SARIF; asking the uploader to read a missing file is noise"
+    )
+    assert _by_name(action, "Warn if the SARIF upload failed")
 
 
 def test_the_action_uses_no_account_and_no_secrets():
@@ -82,7 +92,12 @@ def test_the_action_uses_no_account_and_no_secrets():
 
 
 def test_the_final_step_enforces_the_exit_contract():
-    run = _by_name(_load("action.yml"), "Enforce the exit contract")["run"]
+    step = _by_name(_load("action.yml"), "Enforce the exit contract")
+    run = step["run"]
+    assert step["env"]["SQG_EXIT"] == "${{ steps.scan.outputs.exit-code }}", (
+        "a typo here makes every job an operational failure (exit 1) while the suite "
+        "stays green; the env mapping is the wire"
+    )
     assert "1) echo \"::error::sqg: policy failure" in run
     assert "exit 1" in run
     assert "2) echo \"::warning::sqg: UNVERIFIED" in run
@@ -97,10 +112,14 @@ def test_the_action_tells_a_non_pr_caller_how_to_pass_a_base():
 
 # --- pre-commit ---------------------------------------------------------------------
 
-def test_the_published_hook_scans_the_index():
+def test_the_published_hook_is_advisory_and_scans_the_index():
     hooks = _load(".pre-commit-hooks.yaml")
     hook = next(h for h in hooks if h["id"] == "sqg")
-    assert "--staged" in hook["entry"]
+    assert hook["entry"].startswith("sqg-hook"), (
+        "the advisory wrapper maps a finding (exit 1) to a passing hook; sqg pr itself "
+        "must not be the entry, or every TODO reds every commit"
+    )
+    assert "do not fail the commit" in hook["description"]
     assert hook["pass_filenames"] is False, (
         "the diff drives the scan; pre-commit's file list would silently narrow it"
     )

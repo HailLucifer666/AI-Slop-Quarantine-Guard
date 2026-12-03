@@ -42,6 +42,11 @@ SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA_URI = (
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/cs01/schemas/sarif-schema-2.1.0.json"
 )
+# Every imported finding's source_engine carries this prefix. Without it a document
+# whose driver calls itself "sqg" produced source_engine="sqg", which the lane split
+# and `_derive_axes` treat as OUR OWN engine — provenance falsified in the JSON and
+# SARIF we hand consumers (independent review, 2026-12-03).
+SARIF_ENGINE_PREFIX = "sarif:"
 DEFAULT_INFORMATION_URI = "https://github.com/HailLucifer666/AI-Slop-Quarantine-Guard"
 RULES_DOCUMENT_URI = (
     "https://github.com/HailLucifer666/AI-Slop-Quarantine-Guard/blob/main/docs/CHECKS_CATALOG.md"
@@ -368,8 +373,10 @@ def import_sarif(document: Any, *, default_tool: str = "external") -> List[Findi
                     if isinstance(candidate, Mapping) and isinstance(candidate.get("id"), str):
                         rule_id = candidate["id"]
             rule_id = rule_id or "unknown"
-            safe_tool = re.sub(r"\s+", "-", tool_name) or default_tool
+            safe_tool = re.sub(r"\s+", "-", tool_name).strip() or default_tool
             namespaced = f"{safe_tool}:{rule_id}"
+            # The prefix makes the external lane unforgeable by a document's own name.
+            source_engine = f"{SARIF_ENGINE_PREFIX}{safe_tool}"
 
             message = result.get("message")
             text = ""
@@ -435,7 +442,7 @@ def import_sarif(document: Any, *, default_tool: str = "external") -> List[Findi
                 verification_state=VerificationState.INCONCLUSIVE,
                 introduced_state=IntroducedState.UNKNOWN,
                 context_engine="sarif_external",
-                source_engine=tool_name,
+                source_engine=source_engine,
                 limitations=[f"Imported from {tool_name}; SQG did not re-verify this claim."],
             ))
     return findings

@@ -30,9 +30,12 @@ import asyncio
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import traceback
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -147,6 +150,17 @@ async def _licenses(diff: str, ctx: dict) -> List[Finding]:
         fetch_file=_FETCH_BOUNDARY["fetch_file"],
         fetch_license=_NET_BOUNDARY["fetch_license"],
     )
+
+
+# Control (C0/C1) and bidi-override characters are stripped from every rendered
+# report. JSON/SARIF escape them, so stripping the text is safe there; the human
+# report and the PR receipt would otherwise render repository-controlled text.
+_UNSAFE_TEXT = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+# A SARIF document is untrusted input: cap what one import can cost.
+_MAX_SARIF_BYTES = 20_000_000
+_MAX_SARIF_RESULTS = 10_000
 
 
 class _Operational(Exception):
@@ -265,6 +279,14 @@ def _load_external(pattern_args: Sequence[str]) -> List[Finding]:
     imported: List[Finding] = []
     for path in dict.fromkeys(paths):
         try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            raise _Operational(f"cannot read SARIF {path}: {exc}") from exc
+        if size > _MAX_SARIF_BYTES:
+            raise _Operational(
+                f"SARIF file is {size} bytes (limit {_MAX_SARIF_BYTES}): {path}"
+            )
+        try:
             with open(path, encoding="utf-8") as handle:
                 document = json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
@@ -273,6 +295,10 @@ def _load_external(pattern_args: Sequence[str]) -> List[Finding]:
             imported.extend(import_sarif(document))
         except SarifError as exc:
             raise _Operational(f"{path}: {exc}") from exc
+        if len(imported) > _MAX_SARIF_RESULTS:
+            raise _Operational(
+                f"more than {_MAX_SARIF_RESULTS} SARIF results; refusing to import"
+            )
     # Redaction + fingerprints for the external lane, same as native findings.
     return finalize(imported)
 
@@ -291,6 +317,10 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         dest="format",
     )
     parser.add_argument("--output", help="write the report here instead of stdout")
+    parser.add_argument(
+        "--verdict-file",
+        help="also write {verdict, exit_code, profile} as JSON here (for CI wrappers)",
+    )
     parser.add_argument(
         "--receipt", help="also write a compact Markdown PR receipt here",
     )
@@ -333,6 +363,10 @@ def _build_parser() -> argparse.ArgumentParser:
     board.add_argument("--strict", action="store_true",
                        help="exit 1 on a regression against the committed baseline")
     board.add_argument("--metrics", default=None)
+    board.add_argument(
+        "--write-metrics", metavar="PATH", default=None,
+        help="write the measured baseline document (tp/fp/precision) and exit",
+    )
     board.set_defaults(func=cmd_scoreboard)
     return parser
 
@@ -358,8 +392,36 @@ def _rules(args) -> Optional[Set[str]]:
 
 
 def _ledger(args) -> CalibrationLedger:
-    path = args.metrics or _default_metrics_path()
+    """Load the ledger; an EXPLICITLY named missing file is an operational error.
+
+    The default path is allowed to be absent: an uncalibrated checkout must still
+    scan, and nothing blocks without the file. But a caller who names `--metrics`
+    has asked for that measurement, and silently scanning with an empty ledger would
+    make a typo look like "calibrated, nothing to block" (independent review,
+    2026-12-03).
+    """
+    if args.metrics:
+        if not Path(args.metrics).is_file():
+            raise _Operational(f"calibration metrics not found: {args.metrics}")
+        return load_baseline_metrics(args.metrics)
+    path = _default_metrics_path()
+    if not Path(path).is_file():
+        print(
+            f"sqg: no calibration metrics at {path}; no rule can block on this run",
+            file=sys.stderr,
+        )
+        return CalibrationLedger()
     return load_baseline_metrics(path)
+
+
+def _write_verdict(path: str, result: dict) -> None:
+    payload = {
+        "schema": RESULT_SCHEMA,
+        "verdict": result.get("verdict"),
+        "exit_code": result.get("exit_code"),
+        "profile": result.get("profile"),
+    }
+    Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 # --- scan ---------------------------------------------------------------------------
@@ -388,6 +450,8 @@ def cmd_scan(args) -> int:
         ledger=_ledger(args), rules=_rules(args),
     )
     result["exit_code"] = _exit_code(verdict)
+    if args.verdict_file:
+        _write_verdict(args.verdict_file, result)
     _emit(result, args)
     return result["exit_code"]
 
@@ -726,6 +790,8 @@ def cmd_pr(args) -> int:
         ledger=_ledger(args), rules=_rules(args),
     )
     result["exit_code"] = _exit_code(verdict)
+    if args.verdict_file:
+        _write_verdict(args.verdict_file, result)
     _emit(result, args)
     return result["exit_code"]
 
@@ -738,6 +804,12 @@ def cmd_scoreboard(args) -> int:
     except CorpusUnavailable as exc:
         raise _Operational(str(exc)) from exc
     print(board.render())
+    if args.write_metrics:
+        document = board.metrics_document(generated_on=date.today().isoformat())
+        Path(args.write_metrics).write_text(
+            json.dumps(document, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"\nwrote baseline metrics to {args.write_metrics}")
     if not args.strict:
         return EXIT_CLEAN
 
@@ -962,14 +1034,14 @@ def _emit(result: dict, args) -> None:
     else:
         text = _render_text(result)
 
+    text = _UNSAFE_TEXT.sub("", text)
     if args.output:
         Path(args.output).write_text(text + "\n", encoding="utf-8")
-    elif args.format == "text":
-        print(text)
     else:
         print(text)
     if args.receipt:
-        Path(args.receipt).write_text(_render_receipt(result) + "\n", encoding="utf-8")
+        receipt = _UNSAFE_TEXT.sub("", _render_receipt(result))
+        Path(args.receipt).write_text(receipt + "\n", encoding="utf-8")
 
 
 # --- entry point --------------------------------------------------------------------
@@ -993,6 +1065,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     except (ValueError, OSError) as exc:
         # CalibrationConfig validation, malformed metrics, unwritable output.
         print(f"sqg: {exc}", file=sys.stderr)
+        return EXIT_OPERATIONAL
+    except Exception:  # noqa: BLE001 - a crash is operational, never a FLAGGED verdict
+        # Anything unforeseen (a TypeError from an analyzer returning the wrong shape)
+        # must not exit 1: the CI wrapper reads 1 as "policy failure". Exit 3 and show
+        # the traceback, because this is a bug in the tool, not a fact about the code.
+        traceback.print_exc()
+        print("sqg: internal error (see traceback above); no verdict was reached", file=sys.stderr)
         return EXIT_OPERATIONAL
 
 
