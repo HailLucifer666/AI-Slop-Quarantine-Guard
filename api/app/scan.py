@@ -38,6 +38,7 @@ from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
 from app.analyzers.sast import check_sast
 from app.analyzers.secrets import check_secrets
+from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
 from app.analyzers.simplify import check_simplify
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.vulns import check_vulnerabilities
@@ -62,6 +63,7 @@ from app.gate import GateInput, decide
 from app.grouping import group_findings, summarize_groups
 from app.manifests import collect_workspace_names
 from app.registries import check_action_ref, verify_oci_tag
+from app.sdk_index import fetch_sdk_surface
 
 logger = logging.getLogger("scan")
 
@@ -77,6 +79,9 @@ BOUNDARY_DEFAULTS: Dict[str, Callable] = {
     "created_fn": cached_registry_created,
     "verify_action_ref": check_action_ref,
     "verify_oci_tag": verify_oci_tag,
+    # SQG011: an exact pin -> PyPI JSON -> digest-verified wheel -> symbol table.
+    # Nothing in the wheel is imported or executed.
+    "fetch_sdk_surface": fetch_sdk_surface,
 }
 NETWORK_BOUNDARIES: Tuple[str, ...] = tuple(BOUNDARY_DEFAULTS)
 
@@ -476,6 +481,7 @@ async def run_scan(
         ("typosquat", "SQG007", lambda ctx: check_typosquat(diff, ctx)),
         ("simplify", "SQG009", lambda ctx: check_simplify(diff, ctx)),
         ("supply_chain", "SQG010", lambda ctx: check_supply_chain(diff, ctx)),
+        ("sdk_hallucinations", "SQG011", lambda ctx: check_sdk_hallucinations(diff, ctx)),
     ]
     disabled = settings.disabled_analyzer_ids
     total = len(analyzers)

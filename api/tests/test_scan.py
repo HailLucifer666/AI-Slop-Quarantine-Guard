@@ -1,11 +1,13 @@
 """Whole-repo scan: offline analyzers fire over full files; analytics aggregate correctly.
 
-Kept network-free on purpose: no manifest files are planted, so the registry/OSV/license
-analyzers find nothing to look up. The offline analyzers (secrets, placeholders) carry the
-assertions.
+Kept network-free on purpose: where a test plants an exact pin and a Python import, it
+also injects the wheel-surface boundary with a synthetic wheel. Otherwise the scan would
+download a real wheel, and the test would pass or fail on PyPI's availability.
 """
 
 import asyncio
+import io
+import zipfile
 
 import pytest
 
@@ -132,12 +134,25 @@ async def test_fully_covered_scan_reports_clean():
     async def permissive_license(_ecosystem, _name, _client=None):
         return "MIT"
 
+    async def pinned_surface(_name: str, _version: str):
+        from app.sdk_index import surface_from_wheel_bytes
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(
+                "requests/__init__.pyi", "def get(url: str, **kwargs): ...\n"
+            )
+        return surface_from_wheel_bytes(buffer.getvalue(), "requests", "2.32.3")
+
     result = await run_scan(
         files,
         overrides={
             "check_exists": no_missing_packages,
             "query_batch": no_vulns,
             "fetch_license": permissive_license,
+            # SQG011 needs the wheel the pin resolves to. Injecting it keeps the suite
+            # hermetic; without it this test would download from PyPI.
+            "fetch_sdk_surface": pinned_surface,
         },
     )
 
@@ -228,7 +243,8 @@ async def test_run_scan_emits_honest_phase_progress():
     # Every analyzer reports exactly once, whatever order they finish in.
     assert sorted(c["phase"] for c in calls[:-1]) == sorted(
         ["dependencies", "placeholders", "secrets", "vulnerabilities",
-         "sast", "licenses", "typosquat", "simplify", "supply_chain"]
+         "sast", "licenses", "typosquat", "simplify", "supply_chain",
+         "sdk_hallucinations"]
     )
     assert all(c["files_total"] == 1 for c in calls)
     # findings_so_far is monotonic non-decreasing

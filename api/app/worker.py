@@ -24,8 +24,10 @@ from app.analyzers.sast import check_sast
 from app.analyzers.licenses import check_licenses
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
+from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
 from app.registries import check_action_ref, verify_oci_tag
+from app.sdk_index import fetch_sdk_surface
 from app.analyzers.base import CoverageIssue, finalize
 from app.redaction import configure_redacting_logging, sanitize_url_origin
 from app.checks import (
@@ -252,6 +254,7 @@ async def _run_pr_analysis(
         "created_fn": cached_registry_created,
         "verify_action_ref": check_action_ref,
         "verify_oci_tag": verify_oci_tag,
+        "fetch_sdk_surface": fetch_sdk_surface,
         # Same inputs a whole-repo scan gets, so the two paths cannot disagree about
         # what a rule can see.
         "files": bundle.files,
@@ -275,6 +278,7 @@ async def _run_pr_analysis(
         ("SQG007", lambda ctx: check_typosquat(diff_text, ctx)),
         ("SQG009", lambda ctx: check_simplify(diff_text, ctx)),
         ("SQG010", lambda ctx: check_supply_chain(diff_text, ctx)),
+        ("SQG011", lambda ctx: check_sdk_hallucinations(diff_text, ctx)),
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.

@@ -295,6 +295,15 @@ CAPABILITIES: Dict[str, RuleCapability] = {
         # file reads `not_applicable`, not a clean pass over text it never looked at.
         paths=frozenset({".github/workflows/", "dockerfile", "docker-compose"}),
     ),
+    "SQG011": RuleCapability(
+        "SQG011", "Hallucinated SDK symbols",
+        # Python only, structurally: the surface is compared against the imports and
+        # keyword arguments in Python source. An exact pin is also required, but the
+        # analyzer reports that itself — a repo with Python and no lockfile must read
+        # PARTIAL (it has imports nobody could resolve), not `not_applicable`, which
+        # would say there was nothing here to check.
+        languages=frozenset({"Python"}),
+    ),
 }
 
 # The server-owned set of rules every new scan must account for. A missing row is not

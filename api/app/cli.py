@@ -45,6 +45,7 @@ from app.analyzers.base import (
     finalize,
 )
 from app.analyzers.supply_chain import check_supply_chain
+from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
@@ -85,6 +86,7 @@ from app.grouping import group_findings, summarize_groups
 from app.ingest import MAX_FILE_BYTES, IngestError, walk_dir
 from app.manifests import collect_workspace_names
 from app.registries import check_action_ref, verify_oci_tag
+from app.sdk_index import fetch_sdk_surface
 from app.sarif import SarifError, build_sarif, import_sarif, merge_external_findings
 from app.scan import (
     ANALYZER_BUDGET,
@@ -127,6 +129,7 @@ _PR_RUNNERS = [
     ("SQG007", lambda ctx, diff: check_typosquat(diff, ctx)),
     ("SQG009", lambda ctx, diff: check_simplify(diff, ctx)),
     ("SQG010", lambda ctx, diff: check_supply_chain(diff, ctx)),
+    ("SQG011", lambda ctx, diff: check_sdk_hallucinations(diff, ctx)),
 ]
 
 # Set by _analyze_pr for the SQG004/SQG005 boundaries, so the thunks above stay
@@ -679,6 +682,7 @@ async def _analyze_pr(
         created_fn = overrides["created_fn"]
         verify_action_ref = overrides["verify_action_ref"]
         oci_verify = overrides["verify_oci_tag"]
+        sdk_surface = overrides["fetch_sdk_surface"]
     else:
         _NET_BOUNDARY["query_batch"] = cached_osv_batch
         _NET_BOUNDARY["fetch_license"] = cached_license
@@ -686,6 +690,7 @@ async def _analyze_pr(
         created_fn = cached_registry_created
         verify_action_ref = check_action_ref
         oci_verify = verify_oci_tag
+        sdk_surface = fetch_sdk_surface
     _FETCH_BOUNDARY["fetch_file"] = _git_fetch_four(root, ref, dict(contents))
 
     repo_context = {
@@ -703,6 +708,7 @@ async def _analyze_pr(
         "created_fn": created_fn,
         "verify_action_ref": verify_action_ref,
         "verify_oci_tag": oci_verify,
+        "fetch_sdk_surface": sdk_surface,
         "mode": "pr",
     }
 

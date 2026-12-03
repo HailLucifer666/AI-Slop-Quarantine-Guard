@@ -298,6 +298,17 @@ ANCESTOR_MANIFEST_NAMES = (
     "build.gradle.kts",
     ".npmrc",
     ".yarnrc.yml",
+    # Lockfiles are the authority for INSTALLED versions, and a manifest alone only
+    # declares ranges. Without them a Python PR that touches one file and not its
+    # lockfile reads as "could not determine the version" for every rule that needs
+    # one — true but useless, because the answer was one directory up the whole time.
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
 )
 
 

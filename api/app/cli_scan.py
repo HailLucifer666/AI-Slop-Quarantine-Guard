@@ -62,6 +62,15 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
     async def unknown_oci_tag(_registry, _repository, _tag, _client=None):
         return Existence.UNKNOWN
 
+    async def no_sdk_surface(_distribution, _version, _client=None):
+        # No network: SQG011 must disclose that it could not read the wheel, never
+        # infer a symbol's absence from a surface it does not have.
+        from app.sdk_index import SurfaceUnavailable
+
+        return SurfaceUnavailable(
+            "sqg011_offline", "offline mode does not download wheels"
+        )
+
     stubs: Dict[str, Callable[..., Any]] = {
         "check_exists": unknown_existence,
         "query_batch": no_vuln_data,
@@ -69,6 +78,7 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
         "created_fn": no_registry_age,
         "verify_action_ref": unknown_action_ref,
         "verify_oci_tag": unknown_oci_tag,
+        "fetch_sdk_surface": no_sdk_surface,
     }
     # The set comes from scan.py, not from this dict: a boundary added there and not
     # stubbed here would silently fall back to the LIVE client, which is exactly how

@@ -782,14 +782,16 @@ def _module_surface(tree: ast.Module, dotted: str, is_package: bool) -> ModuleSu
             if any(alias.name == "*" for alias in statement.names):
                 surface.wildcard = True
                 continue
-            target = _absolute_module(dotted, is_package, statement.level, statement.module)
-            if target is None:
+            import_target = _absolute_module(
+                dotted, is_package, statement.level, statement.module
+            )
+            if import_target is None:
                 surface.wildcard = True  # an unresolvable relative star is an open surface
                 continue
             for alias in statement.names:
                 local = alias.asname or alias.name
                 surface.names.add(local)
-                surface.imports[local] = (target, alias.name)
+                surface.imports[local] = (import_target, alias.name)
         elif isinstance(statement, ast.Import):
             for alias in statement.names:
                 if alias.asname:
