@@ -51,6 +51,16 @@ packages = ["app"]
 line-length = 100
 target-version = "py39"
 
+[tool.ruff.lint.per-file-ignores]
+# The proof corpus and the recorded wheel sources are INPUTS, not shipped code: their
+# whole job is to contain the defect a rule must find. Linting them for the defect they
+# exist to represent would either forbid the fixture or force a suppression inside the
+# scanned text. The waiver is scoped to this tree and to the named rules, so a fixture
+# that introduces a DIFFERENT lint problem still fails the gate.
+"tests/fixtures/**" = [
+  "E722",  # bare `except:` — the SQG014 positive fixture
+]
+
 [tool.mypy]
 # The SQLAlchemy mypy plugin makes Column(...) attributes type as their value
 # type (Column[str] behaves as str), which is the sanctioned way to type SA 2.0

@@ -1,0 +1,13 @@
+name: ci
+# REFUSAL CASE: the recorded answer for this ref is 403 (rate limit), not 404.
+# An outage is UNKNOWN. Reporting it as "does not exist" would be a false PROVEN claim
+# on a reference that resolves perfectly well.
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: acme/sqg-rate-limited-action@v1
+      - run: echo done

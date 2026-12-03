@@ -3,6 +3,7 @@
     sqg scan <path>              whole-tree scan
     sqg pr [--base REF] [--head REF] [--staged]
     sqg scoreboard [--strict]
+    sqg corpus replay [--rule ID] [--json]
 
 Exit contract (the part CI consumes):
 
@@ -82,7 +83,7 @@ from app.coverage import (
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
 from app.eval.corpus import CorpusUnavailable, score_corpus
-from app.eval.scoreboard import Scoreboard, load_baseline, regressions
+from app.eval.scoreboard import DecisionReport, load_baseline, regressions
 from app.gate import BLOCKING_PROFILES, GateInput, PolicyProfile, Verdict, decide
 from app.github_client import PR_FETCH_MAX_BYTES, PR_FETCH_MAX_FILES, _ancestor_manifest_paths
 from app.grouping import group_findings, summarize_groups
@@ -380,6 +381,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="write the measured baseline document (tp/fp/precision) and exit",
     )
     board.set_defaults(func=cmd_scoreboard)
+
+    corpus = sub.add_parser("corpus", help="replay the proof corpus decision by decision")
+    corpus_sub = corpus.add_subparsers(dest="corpus_command", required=True)
+    replay = corpus_sub.add_parser(
+        "replay",
+        help="compare every declared decision against the real engine (exit 1 on mismatch)",
+    )
+    replay.add_argument("--rule", action="append", default=[],
+                        help="only this rule id (repeatable)")
+    replay.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    replay.set_defaults(func=cmd_corpus_replay)
     return parser
 
 
@@ -817,20 +829,25 @@ def cmd_pr(args) -> int:
     return result["exit_code"]
 
 
-# --- scoreboard ---------------------------------------------------------------------
+# --- scoreboard and corpus replay ---------------------------------------------------
 
 def cmd_scoreboard(args) -> int:
     try:
-        board: Scoreboard = asyncio.run(score_corpus())
+        report: DecisionReport = asyncio.run(score_corpus())
     except CorpusUnavailable as exc:
         raise _Operational(str(exc)) from exc
-    print(board.render())
+    print(report.render())
     if args.write_metrics:
-        document = board.metrics_document(generated_on=date.today().isoformat())
+        document = report.board.metrics_document(generated_on=date.today().isoformat())
         Path(args.write_metrics).write_text(
             json.dumps(document, indent=2) + "\n", encoding="utf-8"
         )
         print(f"\nwrote baseline metrics to {args.write_metrics}")
+    # A decision mismatch is not a "regression against a baseline" — it is the corpus
+    # and the engine disagreeing about a fact. Comparing against a baseline cannot
+    # excuse it, so it fails in both modes.
+    if not report.ok:
+        return EXIT_POLICY
     if not args.strict:
         return EXIT_CLEAN
 
@@ -840,7 +857,7 @@ def cmd_scoreboard(args) -> int:
             "no committed baseline metrics to compare against "
             f"({args.metrics or _default_metrics_path()}); write one before using --strict"
         )
-    problems = regressions(board, baseline)
+    problems = regressions(report.board, baseline)
     if problems:
         print("\nREGRESSIONS")
         for problem in problems:
@@ -848,6 +865,61 @@ def cmd_scoreboard(args) -> int:
         return EXIT_POLICY
     print("\nNo regressions against the committed baseline.")
     return EXIT_CLEAN
+
+
+def cmd_corpus_replay(args) -> int:
+    """`sqg corpus replay` — the CI gate for decision-level accuracy.
+
+    Exit 1 on ANY mismatch, including a declaration that no finding satisfies. `--rule`
+    narrows the report so a developer iterating on one rule is not drowned by the rest;
+    it deliberately does not narrow the exit code to only that rule's cases, because a
+    run that hides half the corpus is not evidence about the corpus.
+    """
+    try:
+        report: DecisionReport = asyncio.run(score_corpus())
+    except CorpusUnavailable as exc:
+        raise _Operational(str(exc)) from exc
+
+    wanted = {rule.upper() for rule in args.rule}
+    if wanted:
+        unknown = sorted(wanted - set(CAPABILITIES))
+        if unknown:
+            raise _Operational(
+                f"unknown rule id(s): {', '.join(unknown)}; known: {', '.join(sorted(CAPABILITIES))}"
+            )
+        report = DecisionReport(
+            board=report.board,
+            mismatches=[m for m in report.mismatches if m.rule_id in wanted],
+        )
+
+    if args.json:
+        print(json.dumps({
+            "ok": report.ok,
+            "unit": "decision",
+            "strata": [
+                s.to_dict()
+                for s in sorted(report.board.strata.values(),
+                                key=lambda s: (s.rule_id, s.input_class))
+                if not wanted or s.rule_id in wanted
+            ],
+            "mismatches": [
+                {"fixture": m.fixture, "kind": m.kind, "rule_id": m.rule_id,
+                 "input_class": m.input_class, "detail": m.detail}
+                for m in report.mismatches
+            ],
+        }, indent=2))
+    elif wanted:
+        print(report.board.render())
+        if report.mismatches:
+            print(f"\nMISMATCHES ({len(report.mismatches)})")
+            for mismatch in report.mismatches:
+                print(f"- {mismatch}")
+        else:
+            print("\nEvery declared decision matched; no unexpected findings.")
+    else:
+        print(report.render())
+
+    return EXIT_CLEAN if report.ok else EXIT_POLICY
 
 
 # --- rendering ----------------------------------------------------------------------

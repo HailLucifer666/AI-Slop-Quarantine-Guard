@@ -561,11 +561,18 @@ def _board(*cases):
     return board
 
 
+def _report(board, mismatches=()):
+    """`score_corpus` returns a DecisionReport: the board plus any disagreements."""
+    from app.eval.scoreboard import DecisionReport
+
+    return DecisionReport(board=board, mismatches=list(mismatches))
+
+
 def test_scoreboard_prints_the_strata(monkeypatch, capsys):
-    board = _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1}))
+    report = _report(_board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1})))
 
     async def fake_score_corpus():
-        return board
+        return report
 
     monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
     code = cli.main(["scoreboard"])
@@ -574,11 +581,33 @@ def test_scoreboard_prints_the_strata(monkeypatch, capsys):
     assert "SQG001" in out and "LCB95" in out
 
 
-def test_scoreboard_strict_fails_on_a_regression(monkeypatch, capsys):
-    board = _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 2}))  # one false positive
+def test_scoreboard_fails_on_a_decision_mismatch_without_strict(monkeypatch, capsys):
+    """A corpus/engine disagreement is not excused by a baseline.
+
+    `--strict` compares against committed numbers; a mismatch means the engine and the
+    labelled fact disagree, which no baseline can license.
+    """
+    from app.eval.scoreboard import DecisionMismatch
+
+    report = _report(
+        _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1})),
+        mismatches=[DecisionMismatch("fx", "missing", "SQG011", "python_import_symbol", "gone")],
+    )
 
     async def fake_score_corpus():
-        return board
+        return report
+
+    monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
+    code = cli.main(["scoreboard"])
+    assert code == cli.EXIT_POLICY
+    assert "MISMATCHES" in capsys.readouterr().out
+
+
+def test_scoreboard_strict_fails_on_a_regression(monkeypatch, capsys):
+    report = _report(_board(("SQG001", {"SQG001": 1}, (), {"SQG001": 2})))  # one false positive
+
+    async def fake_score_corpus():
+        return report
 
     monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
     monkeypatch.setattr(cli, "load_baseline", lambda _path: {
@@ -591,10 +620,10 @@ def test_scoreboard_strict_fails_on_a_regression(monkeypatch, capsys):
 
 
 def test_scoreboard_strict_without_a_baseline_is_operational(monkeypatch, capsys):
-    board = _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1}))
+    report = _report(_board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1})))
 
     async def fake_score_corpus():
-        return board
+        return report
 
     monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
     monkeypatch.setattr(cli, "load_baseline", lambda _path: None)
@@ -604,17 +633,52 @@ def test_scoreboard_strict_without_a_baseline_is_operational(monkeypatch, capsys
 
 
 def test_scoreboard_write_metrics_emits_a_usable_baseline(monkeypatch, tmp_path, capsys):
-    board = _board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1}))
+    report = _report(_board(("SQG001", {"SQG001": 1}, (), {"SQG001": 1})))
 
     async def fake_score_corpus():
-        return board
+        return report
 
     monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
     target = tmp_path / "metrics.json"
     code = cli.main(["scoreboard", "--write-metrics", str(target)])
     payload = json.loads(target.read_text(encoding="utf-8"))
     assert code == cli.EXIT_CLEAN
+    assert payload["unit"] == "decision_level_corpus"
     assert payload["strata"][0]["precision"] == 1.0, (
         "regressions() reads precision; a baseline without it silently weakens the check"
     )
     assert "73/73" in payload["note"]
+
+
+# --- corpus replay ------------------------------------------------------------------
+
+def test_corpus_replay_is_clean_when_every_decision_matches(monkeypatch, capsys):
+    report = _report(_board(("SQG011", {"SQG011": 1}, (), {"SQG011": 1})))
+
+    async def fake_score_corpus():
+        return report
+
+    monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
+    code = cli.main(["corpus", "replay"])
+    assert code == cli.EXIT_CLEAN
+    assert "Every declared decision matched" in capsys.readouterr().out
+
+
+def test_corpus_replay_fails_on_a_mismatch_and_honours_rule_filter(monkeypatch, capsys):
+    from app.eval.scoreboard import DecisionMismatch
+
+    report = _report(
+        _board(("SQG011", {"SQG011": 1}, (), {"SQG011": 1})),
+        mismatches=[DecisionMismatch("fx", "missing", "SQG011", "python_import_symbol", "gone")],
+    )
+
+    async def fake_score_corpus():
+        return report
+
+    monkeypatch.setattr(cli, "score_corpus", fake_score_corpus)
+    assert cli.main(["corpus", "replay"]) == cli.EXIT_POLICY
+    capsys.readouterr()
+
+    # --rule narrows the REPORT. A different rule's run is still a clean run.
+    assert cli.main(["corpus", "replay", "--rule", "SQG012"]) == cli.EXIT_CLEAN
+    assert cli.main(["corpus", "replay", "--rule", "SQG999"]) == cli.EXIT_OPERATIONAL

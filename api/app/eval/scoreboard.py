@@ -8,11 +8,18 @@ This module turns the same data into the numbers a gate can act on:
   * the Wilson 95% LOWER bound of precision, which is what `app.calibration` consumes,
   * abstention (how often a rule was expected to speak and did not).
 
-HONESTY ABOUT THE UNIT. The corpus labels FIXTURES with expected counts per rule, not
-individual decisions. So these are COUNT-level scores: an extra finding on a fixture
-supplies its own count, not a labelled decision. That is enough to catch a precision
-regression and enough to feed the calibration ledger, but it is NOT the decision-unit
-corpus the plan describes, and nothing here should be read as if it were.
+TWO UNITS, AND THE DIFFERENCE MATTERS.
+
+`score_case` is COUNT-level: the corpus says a rule must emit N findings on a fixture,
+and any mismatch is scored in the `"*"` stratum. It catches a precision regression and
+it is what the corpus asserted before decisions were labelled.
+
+`score_decisions` is DECISION-level: the corpus names the individual decision it
+expects — `(rule_id, file, anchor, input_class)` — and each one is matched against a
+finding's own identity. That is what makes a *per-decision* precision claim possible,
+and it is the only unit in which "which call was wrong" can be answered. An anchor is
+a substring of the finding's message or witness, so a finding that moves to a different
+fact stops matching instead of silently counting as correct.
 
 Two rules for anyone editing this file:
   * Never invent a value that was not measured. A stratum with no cases is absent,
@@ -22,12 +29,12 @@ Two rules for anyone editing this file:
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from app.calibration import wilson_lower_bound
 
-# A stratum is keyed by (rule_id, input_class). The corpus does not label input
-# classes yet, so every case lands in "*" — the pooled record for that rule.
+# A stratum is keyed by (rule_id, input_class). Count-level cases land in "*" — the
+# pooled record for that rule — because a count labels no input class.
 POOLED = "*"
 
 
@@ -114,6 +121,152 @@ def score_case(
     )
 
 
+@dataclass(frozen=True)
+class Decision:
+    """One decision the corpus expects, decoupled from where it is declared.
+
+    Kept here rather than importing the corpus's dataclass so that `app` never depends
+    on `tests`: the CLI is a product surface and must import cleanly from an installed
+    wheel, where the corpus does not exist at all.
+    """
+
+    rule_id: str
+    file: str
+    anchor: str
+    input_class: str
+    tier: Optional[str] = None
+
+    @property
+    def identity(self) -> Tuple[str, str, str]:
+        return (self.rule_id, self.file, self.anchor)
+
+
+@dataclass(frozen=True)
+class DecisionMismatch:
+    """One way a run disagreed with the corpus. A single mismatch fails the replay."""
+
+    fixture: str
+    kind: str          # missing | unexpected | input_class | tier
+    rule_id: str
+    input_class: str
+    detail: str
+
+    def __str__(self) -> str:
+        return f"{self.fixture}/{self.rule_id}[{self.input_class}] {self.kind}: {self.detail}"
+
+
+def _finding_file(finding: Mapping[str, object]) -> str:
+    return str(finding.get("file_path") or "").replace("\\", "/")
+
+
+def _finding_haystack(finding: Mapping[str, object]) -> str:
+    """Everything a decision's anchor may legitimately appear in.
+
+    The message is what a user reads; the witness is what makes the claim re-checkable.
+    An anchor in either one identifies the decision — an anchor nowhere is not this
+    decision, which is the whole point of matching on it.
+    """
+    parts = [str(finding.get("message") or "")]
+    witness = finding.get("witness")
+    if isinstance(witness, Mapping):
+        parts.extend(
+            str(witness.get(key) or "") for key in ("kind", "authority", "observed")
+        )
+    return " ".join(parts)
+
+
+def score_decisions(
+    *,
+    fixture: str,
+    expected: Sequence[Decision],
+    counts: Mapping[str, int],
+    forbidden: Iterable[str],
+    findings: Sequence[Mapping[str, object]],
+) -> Tuple[List[StratumScore], List[DecisionMismatch]]:
+    """Score ONE fixture at decision level.
+
+    Identity is ``(rule_id, file, anchor)``. A finding matches a decision when all three
+    agree; the anchor is matched as a substring of the message or witness.
+
+    ``counts`` is the fixture's ``must_find`` map. It stays authoritative for the count
+    it declares: if a rule is expected to emit two findings and only one is individually
+    labelled, the second is neither credit nor blame — it is an unlabelled expectation,
+    not a false positive. Anything beyond the declared count IS a false positive, which
+    is what stops an extra finding from hiding behind a satisfied count.
+    """
+    forbidden_set = set(forbidden)
+    expected_rules = {d.rule_id for d in expected}
+    consumed: set = set()
+    matched_per_rule: Dict[str, int] = {}
+    scored: List[StratumScore] = []
+    mismatches: List[DecisionMismatch] = []
+
+    for decision in expected:
+        match_index = None
+        for index, finding in enumerate(findings):
+            if index in consumed:
+                continue
+            if finding.get("rule_id") != decision.rule_id:
+                continue
+            if _finding_file(finding) != decision.file:
+                continue
+            if decision.anchor not in _finding_haystack(finding):
+                continue
+            match_index = index
+            break
+
+        if match_index is None:
+            scored.append(StratumScore(decision.rule_id, decision.input_class, 0, 0, 1))
+            mismatches.append(DecisionMismatch(
+                fixture=fixture, kind="missing", rule_id=decision.rule_id,
+                input_class=decision.input_class,
+                detail=f"no finding on {decision.file} mentioning {decision.anchor!r}",
+            ))
+            continue
+
+        consumed.add(match_index)
+        matched_per_rule[decision.rule_id] = matched_per_rule.get(decision.rule_id, 0) + 1
+        scored.append(StratumScore(decision.rule_id, decision.input_class, 1, 0, 0))
+
+        finding = findings[match_index]
+        declared_class = str(finding.get("input_class") or "")
+        if declared_class and declared_class != decision.input_class:
+            mismatches.append(DecisionMismatch(
+                fixture=fixture, kind="input_class", rule_id=decision.rule_id,
+                input_class=decision.input_class,
+                detail=f"the rule classified this finding as {declared_class!r}",
+            ))
+        if decision.tier is not None and finding.get("tier") != decision.tier:
+            mismatches.append(DecisionMismatch(
+                fixture=fixture, kind="tier", rule_id=decision.rule_id,
+                input_class=decision.input_class,
+                detail=f"expected tier {decision.tier}, got {finding.get('tier')!r}",
+            ))
+
+    # Everything left over is either an unlabelled expectation or a false positive.
+    for index, finding in enumerate(findings):
+        if index in consumed:
+            continue
+        rule_id = str(finding.get("rule_id") or "")
+        declared_class = str(finding.get("input_class") or "") or POOLED
+        allowance = int(counts.get(rule_id, 0)) - matched_per_rule.get(rule_id, 0)
+        if rule_id in expected_rules and allowance > 0:
+            matched_per_rule[rule_id] = matched_per_rule.get(rule_id, 0) + 1
+            continue
+        scored.append(StratumScore(rule_id, declared_class, 0, 1, 0))
+        mismatches.append(DecisionMismatch(
+            fixture=fixture, kind="unexpected", rule_id=rule_id,
+            input_class=declared_class,
+            detail=(
+                f"at {_finding_file(finding)}: "
+                f"{str(finding.get('message') or '')[:90]}"
+                + (" (rule is forbidden on this fixture)" if rule_id in forbidden_set else "")
+            ),
+        ))
+
+    return scored, mismatches
+
+
 @dataclass
 class Scoreboard:
     """Every stratum, keyed by (rule_id, input_class)."""
@@ -148,7 +301,7 @@ class Scoreboard:
     def to_metrics_payload(self) -> dict:
         """The JSON `app.calibration.CalibrationLedger.from_metrics` reads."""
         return {
-            "unit": "count_level_fixture_expectations",
+            "unit": "decision_level_corpus",
             "strata": [
                 {"rule_id": s.rule_id, "input_class": s.input_class,
                  "tp": s.true_positives, "fp": s.false_positives}
@@ -170,37 +323,74 @@ class Scoreboard:
             row["precision"] = round(by_key[(row["rule_id"], row["input_class"])].precision, 4)
         payload["generated_on"] = generated_on
         payload["note"] = (
-            "Generated by `sqg scoreboard --write-metrics`. Strata are small on "
-            "purpose: the 30-sample floor exists, but 30/30 has a Wilson 95% lower "
-            "bound of 0.887 and 73/73 is 0.9500 — blocking is earned at roughly 73 "
-            "consecutive correct decisions, not 30."
+            "Generated by `sqg scoreboard --write-metrics`. Each stratum is "
+            "(rule, input_class) and counts INDIVIDUAL decisions, so the sample sizes "
+            "are small on purpose: 73/73 has a Wilson 95% lower bound of 0.9500 and "
+            "30/30 is 0.887, so blocking is earned at roughly 73 consecutive correct "
+            "decisions in one stratum. Every stratum below is far smaller than that, "
+            "which is why the ledger cannot license a rule to block yet. That floor is "
+            "the product's own honesty rule, not a missing feature."
         )
         return payload
 
     def render(self) -> str:
         rows = sorted(self.strata.values(), key=lambda s: (s.rule_id, s.input_class))
-        header = f"{'RULE':<8} {'CLASS':<18} {'TP':>4} {'FP':>4} {'FN':>4} {'PREC':>6} {'REC':>6} {'LCB95':>6}"
+        # Column widths follow the data. Input-class names are not a fixed vocabulary
+        # (a rule declares its own), so a hardcoded width silently ran two of them
+        # together the first time a longer name appeared.
+        rule_w = max([len("RULE")] + [len(s.rule_id) for s in rows])
+        class_w = max([len("CLASS")] + [len(s.input_class) for s in rows])
+        header = (
+            f"{'RULE':<{rule_w}} {'CLASS':<{class_w}} {'TP':>4} {'FP':>4} {'FN':>4} "
+            f"{'PREC':>6} {'REC':>6} {'LCB95':>6}"
+        )
         lines = [header, "-" * len(header)]
         for s in rows:
             lines.append(
-                f"{s.rule_id:<8} {s.input_class:<18} {s.true_positives:>4} "
+                f"{s.rule_id:<{rule_w}} {s.input_class:<{class_w}} {s.true_positives:>4} "
                 f"{s.false_positives:>4} {s.false_negatives:>4} "
                 f"{s.precision:>6.3f} {s.recall:>6.3f} {s.lcb95:>6.3f}"
             )
         totals = self.totals
         lines.append(
-            f"{'TOTAL':<8} {'':<18} {totals.true_positives:>4} {totals.false_positives:>4} "
-            f"{totals.false_negatives:>4} {totals.precision:>6.3f} {totals.recall:>6.3f} "
-            f"{totals.lcb95:>6.3f}"
+            f"{'TOTAL':<{rule_w}} {'':<{class_w}} {totals.true_positives:>4} "
+            f"{totals.false_positives:>4} {totals.false_negatives:>4} "
+            f"{totals.precision:>6.3f} {totals.recall:>6.3f} {totals.lcb95:>6.3f}"
         )
+        return "\n".join(lines)
+
+
+@dataclass
+class DecisionReport:
+    """The decision-level result for the whole corpus.
+
+    ``ok`` is False on a SINGLE mismatch of any kind — a missing decision, an
+    unexpected one, a rule disagreeing about its own input class, or a decision that
+    reached a weaker verification tier than the fact supports.
+    """
+
+    board: Scoreboard
+    mismatches: List[DecisionMismatch] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.mismatches
+
+    def render(self) -> str:
+        lines = [self.board.render()]
+        if not self.mismatches:
+            lines.append("\nEvery declared decision matched; no unexpected findings.")
+            return "\n".join(lines)
+        lines.append(f"\nMISMATCHES ({len(self.mismatches)})")
+        for mismatch in self.mismatches:
+            lines.append(f"- {mismatch}")
         return "\n".join(lines)
 
 
 # Rules the proof corpus expects to be scored, and the forbidden-rule sets it
 # declares. Kept as a function of the corpus data rather than a hand-typed list so a
 # new fixture is scored without touching this module.
-def scoreboard_from_cases(
-    cases: Iterable[Tuple[str, Mapping[str, int], Iterable[str], Mapping[str, int]]],
+def scoreboard_from_cases(    cases: Iterable[Tuple[str, Mapping[str, int], Iterable[str], Mapping[str, int]]],
 ) -> Scoreboard:
     """Build a scoreboard from (rule_id, expected, surprises, actual) tuples."""
     board = Scoreboard()

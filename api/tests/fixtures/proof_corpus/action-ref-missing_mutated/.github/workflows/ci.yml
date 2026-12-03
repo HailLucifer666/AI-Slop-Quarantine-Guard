@@ -1,0 +1,11 @@
+name: ci
+# MUTATION of `action-ref-missing`: the ref resolves, so the 404 finding must vanish.
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+      - run: echo done

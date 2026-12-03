@@ -1,0 +1,12 @@
+name: ci
+# `permissions:` is present and no checkout step is used, so the three hygiene checks
+# in this rule stay silent: the only decision this fixture can produce is the 404.
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: acme/sqg-missing-action@v1
+      - run: echo done

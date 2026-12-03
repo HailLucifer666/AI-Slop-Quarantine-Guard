@@ -1,9 +1,18 @@
-"""Score the committed proof corpus through the REAL engine.
+"""Score the committed proof corpus through the REAL engine, decision by decision.
 
-`tests/test_accuracy.py` already asserts each fixture pass/fail. This module runs the
-same corpus through the same entry point (`app.scan.run_scan`) and returns the counts
-as a :class:`app.eval.scoreboard.Scoreboard`, which is what `sqg scoreboard` prints and
-what `api/corpus/baseline_metrics.json` is generated from.
+`tests/test_accuracy.py` asserts each fixture pass/fail on counts. This module runs the
+same corpus through the same entry point (`app.scan.run_scan`) and scores the
+INDIVIDUAL decisions the corpus declares — `(rule_id, file, anchor, input_class)` —
+which is what `sqg corpus replay` prints and what `api/corpus/baseline_metrics.json` is
+generated from.
+
+Two things are checked per fixture, and they answer different questions:
+
+* the declared decisions are made (missing ones are false negatives, unexpected ones
+  are false positives, grouped into the decision's own input class);
+* the fixture's MUTATION — the same files with the underlying fact flipped — produces
+  none of that rule's findings. A detector keyed off the fixture's shape rather than
+  off the fact fails here.
 
 It lives under ``app`` because the CLI is a product surface. The ground truth and the
 fixtures live under ``tests`` and are imported lazily: an installed wheel has no corpus,
@@ -12,9 +21,15 @@ one. A missing corpus raises :class:`CorpusUnavailable`, which the CLI maps to e
 """
 
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
-from app.eval.scoreboard import Scoreboard, score_case
+from app.eval.scoreboard import (
+    Decision,
+    DecisionMismatch,
+    DecisionReport,
+    Scoreboard,
+    score_decisions,
+)
 from app.ingest import walk_dir
 from app.scan import run_scan
 
@@ -30,19 +45,20 @@ def _corpus_root(corpus_dir: Optional[Path]) -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-async def score_corpus(corpus_dir: Optional[Path] = None) -> Scoreboard:
-    """Run every labelled fixture and score each declared rule.
+async def _findings_for(fixture_dir: Path, overrides: Dict[str, Callable[..., Any]]) -> List[dict]:
+    ingested = walk_dir(str(fixture_dir))
+    result = await run_scan(ingested.files, ingested.skipped, overrides=overrides)
+    return list(result["findings"])
 
-    Rules are scored when the corpus declares an expectation about them
-    (``must_find`` or ``must_not_find``). An unexpected rule firing on a fixture that
-    never mentioned it is left unscored rather than guessed at — the same honesty the
-    scoreboard module documents at the top.
-    """
+
+async def score_corpus(corpus_dir: Optional[Path] = None) -> DecisionReport:
+    """Score every labelled fixture's decisions, and prove each mutation goes silent."""
     try:
-        from tests.proof_ground_truth import CORPUS_DIR, EXPECTATIONS, REPLAY_OVERRIDES
+        from tests.proof_ground_truth import CORPUS_DIR, EXPECTATIONS
+        from tests.replay_facts import REPLAY_OVERRIDES
     except ImportError as exc:  # pragma: no cover - exercised only by an installed wheel
         raise CorpusUnavailable(
-            "the proof corpus is not installed; run `sqg scoreboard` from a source checkout"
+            "the proof corpus is not installed; run `sqg corpus replay` from a source checkout"
         ) from exc
 
     root = _corpus_root(corpus_dir)
@@ -50,24 +66,51 @@ async def score_corpus(corpus_dir: Optional[Path] = None) -> Scoreboard:
     if not corpus.is_dir():
         raise CorpusUnavailable(f"proof corpus not found at {corpus}")
 
+    overrides = cast(Dict[str, Callable[..., Any]], REPLAY_OVERRIDES)
     board = Scoreboard()
+    mismatches: List[DecisionMismatch] = []
+
     for expectation in EXPECTATIONS:
         fixture = corpus / expectation.fixture
         if not fixture.is_dir():
             raise CorpusUnavailable(f"fixture missing on disk: {fixture}")
-        ingested = walk_dir(str(fixture))
-        result = await run_scan(
-            ingested.files, ingested.skipped,
-            overrides=cast(Dict[str, Callable[..., Any]], REPLAY_OVERRIDES),
+
+        findings = await _findings_for(fixture, overrides)
+        scored, fixture_mismatches = score_decisions(
+            fixture=expectation.fixture,
+            expected=[
+                Decision(
+                    rule_id=d.rule_id, file=d.file, anchor=d.anchor,
+                    input_class=d.input_class, tier=d.tier,
+                )
+                for d in expectation.decisions
+            ],
+            counts=expectation.must_find,
+            forbidden=expectation.forbidden,
+            findings=findings,
         )
-        counts: Dict[str, int] = {}
-        for finding in result["findings"]:
-            counts[finding["rule_id"]] = counts.get(finding["rule_id"], 0) + 1
-        for rule_id in sorted(set(expectation.must_find) | set(expectation.must_not_find)):
-            board.add(score_case(
-                rule_id=rule_id,
-                expected=expectation.must_find,
-                surprises=expectation.must_not_find,
-                actual=counts,
-            ))
-    return board
+        for score in scored:
+            board.add(score)
+        mismatches.extend(fixture_mismatches)
+
+        if expectation.mutation:
+            mutated = corpus / expectation.mutation
+            if not mutated.is_dir():
+                raise CorpusUnavailable(
+                    f"mutation fixture missing on disk: {mutated} "
+                    f"(declared by {expectation.fixture})"
+                )
+            for finding in await _findings_for(mutated, overrides):
+                rule_id = str(finding.get("rule_id") or "")
+                if rule_id not in expectation.rules_under_test():
+                    continue
+                mismatches.append(DecisionMismatch(
+                    fixture=expectation.mutation, kind="mutation", rule_id=rule_id,
+                    input_class=str(finding.get("input_class") or "*"),
+                    detail=(
+                        "the fact this fixture flips, yet the rule still fired at "
+                        f"{finding.get('file_path')}: {str(finding.get('message') or '')[:80]}"
+                    ),
+                ))
+
+    return DecisionReport(board=board, mismatches=mismatches)
