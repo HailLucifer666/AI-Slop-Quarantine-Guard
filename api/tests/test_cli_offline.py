@@ -68,3 +68,26 @@ async def test_an_offline_scan_sends_no_http_request(monkeypatch):
     # `errored` rule is a crash, not a pass, so it is excluded explicitly.
     statuses = {r["rule_id"]: r["status"] for r in result["coverage"]["rules"]}
     assert statuses["SQG001"] not in {"errored", "timed_out"}, statuses
+
+
+@pytest.mark.asyncio
+async def test_an_offline_scan_never_invents_a_missing_action_ref():
+    """SQG010's PROVEN claim is a 404; offline there is no 404 to observe."""
+    files = {
+        "app.py": "x = 1\n",
+        ".github/workflows/ci.yml": (
+            "name: ci\non: [push]\npermissions:\n  contents: read\n"
+            "jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: fake-org/fake-action@v1\n"
+        ),
+    }
+    overrides = await _offline_overrides()
+    result = await run_scan(files, overrides=overrides)
+    sqg010 = [f for f in result["findings"] if f["rule_id"] == "SQG010"]
+    assert all(f["witness"] is None for f in sqg010), (
+        "offline must never produce a PROVEN '404' for an action ref"
+    )
+    statuses = {row["rule_id"]: row["status"] for row in result["coverage"]["rules"]}
+    assert statuses["SQG010"] == "partial", (
+        "the unverified ref must be disclosed as a coverage gap, not a pass"
+    )

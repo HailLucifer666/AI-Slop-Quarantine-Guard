@@ -44,6 +44,7 @@ from app.analyzers.base import (
     Finding,
     finalize,
 )
+from app.analyzers.ci_supply_chain import check_ci_supply_chain
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
@@ -83,6 +84,7 @@ from app.github_client import PR_FETCH_MAX_BYTES, PR_FETCH_MAX_FILES, _ancestor_
 from app.grouping import group_findings, summarize_groups
 from app.ingest import MAX_FILE_BYTES, IngestError, walk_dir
 from app.manifests import collect_workspace_names
+from app.registries import check_action_ref
 from app.sarif import SarifError, build_sarif, import_sarif, merge_external_findings
 from app.scan import (
     ANALYZER_BUDGET,
@@ -124,6 +126,7 @@ _PR_RUNNERS = [
     ("SQG005", lambda ctx, diff: _licenses(diff, ctx)),
     ("SQG007", lambda ctx, diff: check_typosquat(diff, ctx)),
     ("SQG009", lambda ctx, diff: check_simplify(diff, ctx)),
+    ("SQG010", lambda ctx, diff: check_ci_supply_chain(diff, ctx)),
 ]
 
 # Set by _analyze_pr for the SQG004/SQG005 boundaries, so the thunks above stay
@@ -674,11 +677,13 @@ async def _analyze_pr(
         _NET_BOUNDARY["fetch_license"] = overrides["fetch_license"]
         check_exists = overrides["check_exists"]
         created_fn = overrides["created_fn"]
+        verify_action_ref = overrides["verify_action_ref"]
     else:
         _NET_BOUNDARY["query_batch"] = cached_osv_batch
         _NET_BOUNDARY["fetch_license"] = cached_license
         check_exists = cached_existence
         created_fn = cached_registry_created
+        verify_action_ref = check_action_ref
     _FETCH_BOUNDARY["fetch_file"] = _git_fetch_four(root, ref, dict(contents))
 
     repo_context = {
@@ -694,6 +699,7 @@ async def _analyze_pr(
         "added_by_file": _added_lines_by_file(added),
         "check_exists": check_exists,
         "created_fn": created_fn,
+        "verify_action_ref": verify_action_ref,
         "mode": "pr",
     }
 

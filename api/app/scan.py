@@ -33,6 +33,7 @@ from app.analyzers.base import (
 )
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.ast_ctx import BoundedAstCache
+from app.analyzers.ci_supply_chain import check_ci_supply_chain
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
 from app.analyzers.sast import check_sast
@@ -60,6 +61,7 @@ from app.engines import probe_all_cached, rules_missing_an_engine
 from app.gate import GateInput, decide
 from app.grouping import group_findings, summarize_groups
 from app.manifests import collect_workspace_names
+from app.registries import check_action_ref
 
 logger = logging.getLogger("scan")
 
@@ -73,6 +75,7 @@ BOUNDARY_DEFAULTS: Dict[str, Callable] = {
     "query_batch": cached_osv_batch,
     "fetch_license": cached_license,
     "created_fn": cached_registry_created,
+    "verify_action_ref": check_action_ref,
 }
 NETWORK_BOUNDARIES: Tuple[str, ...] = tuple(BOUNDARY_DEFAULTS)
 
@@ -471,6 +474,7 @@ async def run_scan(
         ("licenses", "SQG005", lambda ctx: check_licenses(diff, ctx, fetch_file=fetch4, fetch_license=fetch_license)),
         ("typosquat", "SQG007", lambda ctx: check_typosquat(diff, ctx)),
         ("simplify", "SQG009", lambda ctx: check_simplify(diff, ctx)),
+        ("supply_chain", "SQG010", lambda ctx: check_ci_supply_chain(diff, ctx)),
     ]
     disabled = settings.disabled_analyzer_ids
     total = len(analyzers)

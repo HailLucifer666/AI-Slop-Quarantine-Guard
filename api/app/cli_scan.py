@@ -55,11 +55,16 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
         # downgrade rather than inventing an age. Fail-safe, and no HTTP.
         return None
 
+    async def unknown_action_ref(_owner, _repo, _ref, _client=None):
+        # No network: SQG010 must report the ref as unverified, never as 404.
+        return Existence.UNKNOWN
+
     stubs: Dict[str, Callable[..., Any]] = {
         "check_exists": unknown_existence,
         "query_batch": no_vuln_data,
         "fetch_license": no_license_data,
         "created_fn": no_registry_age,
+        "verify_action_ref": unknown_action_ref,
     }
     # The set comes from scan.py, not from this dict: a boundary added there and not
     # stubbed here would silently fall back to the LIVE client, which is exactly how

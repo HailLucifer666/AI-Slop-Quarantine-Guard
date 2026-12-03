@@ -11,6 +11,7 @@ import pytest
 
 from app import scan as scanmod
 from app.config import settings
+from app.coverage import CAPABILITIES
 from app.scan import aggregate, run_scan
 from app.analyzers.base import Confidence, Evidence, Finding
 
@@ -45,7 +46,7 @@ async def test_kill_switch_drops_a_disabled_analyzer(monkeypatch):
     rules = {f["rule_id"] for f in result["findings"]}
     assert "SQG002" not in rules  # disabled — the secret is not flagged
     assert "SQG003" in rules      # placeholder analyzer still runs
-    assert calls[0]["total"] == 8  # every rule is accounted for, disabled ones included
+    assert calls[0]["total"] == len(CAPABILITIES)  # every rule accounted for, disabled included
 
     # A disabled check must be reported as switched off, never as a silent pass —
     # otherwise turning off the secret scanner would make a repo look secret-free.
@@ -108,7 +109,7 @@ async def test_readme_only_repo_is_clean_only_for_applicable_checks():
     assert statuses["SQG006"] == "not_applicable"
     assert statuses["SQG009"] == "not_applicable"  # no Python to build a tree from
     assert result["coverage"]["rules_applicable"] == 2
-    assert result["coverage"]["rules_not_applicable"] == 6
+    assert result["coverage"]["rules_not_applicable"] == len(CAPABILITIES) - 2
     assert result["coverage"]["rules_incomplete"] == 0
 
 
@@ -218,15 +219,16 @@ async def test_run_scan_emits_honest_phase_progress():
 
     await run_scan({"a.py": "x = 1\n"}, on_progress=cb)
 
-    assert len(calls) == 9  # 8 analyzers + reporting
-    assert [c["index"] for c in calls] == [1, 2, 3, 4, 5, 6, 7, 8, 8]
-    assert [c["completed"] for c in calls[:-1]] == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert all(c["total"] == 8 for c in calls)
+    total = len(CAPABILITIES)
+    assert len(calls) == total + 1  # every analyzer + reporting
+    assert [c["index"] for c in calls] == list(range(1, total + 1)) + [total]
+    assert [c["completed"] for c in calls[:-1]] == list(range(1, total + 1))
+    assert all(c["total"] == total for c in calls)
     assert calls[-1]["phase"] == "reporting"
     # Every analyzer reports exactly once, whatever order they finish in.
     assert sorted(c["phase"] for c in calls[:-1]) == sorted(
         ["dependencies", "placeholders", "secrets", "vulnerabilities",
-         "sast", "licenses", "typosquat", "simplify"]
+         "sast", "licenses", "typosquat", "simplify", "supply_chain"]
     )
     assert all(c["files_total"] == 1 for c in calls)
     # findings_so_far is monotonic non-decreasing

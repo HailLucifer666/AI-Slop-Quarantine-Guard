@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import store, worker
+from app.coverage import CAPABILITIES
 from app.db.models import Base
 from app.ingest import IngestError, IngestResult
 
@@ -76,7 +77,7 @@ async def test_scan_job_readme_records_clean_only_for_applicable_checks(scan_sto
     assert row["findings"] == []
     assert row["analytics"]["clean"] is True
     assert row["coverage"]["rules_applicable"] == 2
-    assert row["coverage"]["rules_not_applicable"] == 6
+    assert row["coverage"]["rules_not_applicable"] == len(CAPABILITIES) - 2
     assert row["coverage"]["rules_incomplete"] == 0
     # The read/total pair is exposed at the top level, not only inside analytics.
     assert row["files_total"] == 1

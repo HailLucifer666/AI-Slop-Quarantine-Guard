@@ -140,6 +140,9 @@ class Census:
     # than a version range: even the declared dependency set is unknown. Values are
     # the parser's human-readable reason, consumed by the coverage detail.
     parse_failures: Dict[str, str] = field(default_factory=dict)
+    # Every ingested path, so a rule that reads a specific file family (SQG010:
+    # workflows and container files) can be judged against its own inventory.
+    file_paths: List[str] = field(default_factory=list)
 
     @property
     def ecosystems(self) -> set:
@@ -160,6 +163,7 @@ def take_census(files: Dict[str, str]) -> Census:
     """Inventory languages, manifests and lockfiles in an ingested file map."""
     census = Census(files_total=len(files))
     for path in files:
+        census.file_paths.append(path)
         base = path.rsplit("/", 1)[-1]
         dot = base.rfind(".")
         ext = base[dot:].lower() if dot > 0 else ""
@@ -234,6 +238,11 @@ class RuleCapability:
     # using ranges (npm's default `^1.2.0`) needs its lockfile to resolve, so an
     # ecosystem with a manifest but no lockfile is partial coverage, not full.
     needs_exact_versions: bool = False
+    # Path substrings this rule reads (lowercase). A rule that reads only workflow or
+    # container files must be judged against THOSE files, not against the repo's
+    # languages or ecosystems: a repo with no workflow has nothing for SQG010, and
+    # saying "ran, covered all text files" would be a false clean.
+    paths: frozenset = frozenset()
 
 
 CAPABILITIES: Dict[str, RuleCapability] = {
@@ -279,6 +288,12 @@ CAPABILITIES: Dict[str, RuleCapability] = {
         # there is nothing to offer for a language with no parser here. A JS/TS repo must
         # read `not_run_unsupported` rather than a clean bill of health it never earned.
         languages=frozenset({"Python"}),
+    ),
+    "SQG010": RuleCapability(
+        "SQG010", "Unresolved CI/container refs",
+        # Only checks that read these families. A repo with no workflow or container
+        # file reads `not_applicable`, not a clean pass over text it never looked at.
+        paths=frozenset({".github/workflows/", "dockerfile", "docker-compose"}),
     ),
 }
 
@@ -362,6 +377,21 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
         return RuleCoverage(rule_id, rule_id, RAN)
 
     coverage = RuleCoverage(rule_id, cap.title, RAN)
+
+    if cap.paths:
+        matches = [
+            path for path in census.file_paths
+            if any(pattern in path.replace("\\", "/").lower() for pattern in cap.paths)
+        ]
+        if not matches:
+            coverage.status = NOT_APPLICABLE
+            coverage.detail = (
+                "no file this check reads was found (it reads "
+                + ", ".join(sorted(cap.paths)) + ")"
+            )
+            return coverage
+        coverage.covered = [f"{len(matches)} matching file(s)"]
+        return coverage
 
     if cap.language_independent:
         coverage.covered = [f"all text files ({census.files_total})"]

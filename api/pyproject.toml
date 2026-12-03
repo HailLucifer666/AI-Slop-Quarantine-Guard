@@ -26,6 +26,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "tree-sitter>=0.23.0",
     "tree-sitter-language-pack>=0.6.0",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +37,7 @@ dev = [
     # The SARIF exporter is validated against the real OASIS schema in tests.
     # A hand-written "shape check" would validate our assumptions, not the spec.
     "jsonschema>=4.21",
+    "types-PyYAML>=6.0",
 ]
 
 [project.scripts]
