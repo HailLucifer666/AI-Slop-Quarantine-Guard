@@ -22,6 +22,8 @@ from app.db.models import (
     WorkerHeartbeat,
 )
 from app.db.session import async_session
+from app.outbox import SCAN_COMPLETED_TOPIC, stage
+from app.tenants import set_session_tenant
 
 # Settings validation contract, shared with settings_router.
 # SQG008 is absent on purpose: it is specified (AI-scratchpad detection) but not built,
@@ -306,6 +308,25 @@ async def complete_scan(scan_id: int, result: dict) -> None:
         await _persist_scan_findings(
             session, scan_id, scan.tenant_id, result.get("findings", [])
         )
+        # The outbox row is staged in THIS transaction, before the commit. That is the
+        # whole point of the outbox: if the process dies after the commit, the intent
+        # to notify is already durable, and the dispatcher sends it on the next pass.
+        # Staging it after the commit would be the fire-and-forget write the outbox
+        # exists to replace.
+        await stage(
+            session,
+            SCAN_COMPLETED_TOPIC,
+            {
+                "scan_id": scan_id,
+                "status": "completed",
+                "total_findings": analytics.get("total_findings", 0),
+                "block_eligible": analytics.get("block_eligible", 0),
+                "would_block": would_block,
+                "files_scanned": scan.files_scanned,
+                "completed_at": _iso_utc(scan.completed_at),
+            },
+            tenant_id=scan.tenant_id,
+        )
         await session.commit()
 
 
@@ -414,51 +435,95 @@ def _row_to_dict(scan: Scan, *, include_findings: bool = False) -> dict:
     return data
 
 
-async def get_scan(scan_id: int) -> Optional[dict]:
-    """Full scan detail (incl. findings) for GET /api/scans/{id}; None if missing."""
+async def _scope_to_tenant(session, statement, tenant_id: Optional[int]):
+    """Apply the tenant to the TRANSACTION and to the STATEMENT.
+
+    Both are needed and neither is redundant:
+
+    * ``set_session_tenant`` is what PostgreSQL row-level security reads
+      (``current_setting('app.tenant_id')``). Without it the policy is fail-closed and
+      a tenant-scoped query returns ZERO rows — the failure that made this wiring land.
+      It is a no-op on SQLite, which has no RLS.
+    * ``Scan.tenant_id == tenant_id`` is the filter SQLite can enforce, and on Postgres
+      it is the second, independent predicate — so a missing GUC hides rows rather than
+      exposing them.
+
+    ``tenant_id is None`` means single-install mode and adds NO predicate: it must never
+    become ``or tenant_id is NULL``, which would hand a tenant every anonymous row.
+    """
+    if tenant_id is None:
+        return statement
+    await set_session_tenant(session, tenant_id)
+    return statement.where(Scan.tenant_id == tenant_id)
+
+
+async def get_scan(scan_id: int, tenant_id: Optional[int] = None) -> Optional[dict]:
+    """Full scan detail (incl. findings) for GET /api/scans/{id}; None if missing.
+
+    With a tenant, another tenant's scan is "missing" rather than forbidden: the
+    difference between 404 and 403 is itself an existence oracle.
+    """
     async with async_session() as session:
-        scan = await session.get(Scan, scan_id)
+        statement = await _scope_to_tenant(
+            session, select(Scan).where(Scan.id == scan_id), tenant_id
+        )
+        scan = (await session.execute(statement)).scalars().first()
         if scan is None:
             return None
         data = _row_to_dict(scan, include_findings=True)
         if scan.status == "queued":
             # Queue context for the dashboard: how many queued scans precede this one.
             # 0 = next up. A RUNNING scan is not queued and counts for nobody.
-            data["queue_position"] = await _queued_ahead(session, scan_id)
+            data["queue_position"] = await _queued_ahead(
+                session, scan_id, tenant_id=tenant_id
+            )
         return data
 
 
-async def _queued_ahead(session, scan_id: int) -> int:
+async def _queued_ahead(session, scan_id: int, tenant_id: Optional[int] = None) -> int:
     """Count queued scans with a smaller id — FIFO, because enqueue follows
     create_scan and ids are assigned at creation. The count self-corrects on every
     poll; if orphan-requeue ever returns jobs out of id order, the position is
     advisory UI information, not a guarantee (the Redis LPOS order is the truth the
-    worker consumes — this number is what a human reads)."""
-    result = await session.execute(
+    worker consumes — this number is what a human reads).
+
+    Tenant-scoped like the row it describes: a queue position counted across every
+    tenant would disclose how busy somebody else's install is.
+    """
+    statement = (
         select(func.count())
         .select_from(Scan)
         .where(Scan.status == "queued", Scan.id < scan_id)
     )
+    statement = await _scope_to_tenant(session, statement, tenant_id)
+    result = await session.execute(statement)
     return int(result.scalar_one())
 
 
-
-async def list_scans(limit: int = 50, offset: int = 0) -> list[dict]:
+async def list_scans(
+    limit: int = 50, offset: int = 0, tenant_id: Optional[int] = None
+) -> list[dict]:
     """Most-recent scans first (summary only, no findings) for the dashboard list."""
     async with async_session() as session:
-        rows = (
-            await session.execute(
-                select(Scan).order_by(Scan.id.desc()).limit(limit).offset(offset)
-            )
-        ).scalars().all()
+        statement = await _scope_to_tenant(
+            session, select(Scan).order_by(Scan.id.desc()).limit(limit).offset(offset),
+            tenant_id,
+        )
+        rows = (await session.execute(statement)).scalars().all()
         return [_row_to_dict(row) for row in rows]
 
 
-async def count_scans() -> int:
-    """Total scan count (all statuses) — pagination metadata for the scans list."""
+async def count_scans(tenant_id: Optional[int] = None) -> int:
+    """Total scan count (all statuses) — pagination metadata for the scans list.
+
+    Scoped with the list it describes. An unscoped total beside a scoped list would
+    leak another tenant's volume, and would report a "has_more" that never comes.
+    """
     async with async_session() as session:
-        result = await session.execute(select(func.count()).select_from(Scan))
-        return result.scalar_one()
+        statement = await _scope_to_tenant(
+            session, select(func.count()).select_from(Scan), tenant_id
+        )
+        return (await session.execute(statement)).scalar_one()
 
 
 # Cap how many completed scans a summary rolls up over. Analytics are stored as a
@@ -468,7 +533,9 @@ async def count_scans() -> int:
 SUMMARY_SCAN_CAP = 2000
 
 
-async def summarize_scans(since: Optional[datetime] = None) -> dict:
+async def summarize_scans(
+    since: Optional[datetime] = None, tenant_id: Optional[int] = None
+) -> dict:
     """Cross-scan rollup for the dashboard overview: clean-pass-rate, totals,
     by-rule, top-files — computed server-side instead of the client re-deriving
     it from a capped scan list on every poll."""
@@ -476,7 +543,9 @@ async def summarize_scans(since: Optional[datetime] = None) -> dict:
         query = select(Scan).where(Scan.status == "completed")
         if since is not None:
             query = query.where(Scan.created_at >= since)
-        query = query.order_by(Scan.id.desc()).limit(SUMMARY_SCAN_CAP)
+        query = await _scope_to_tenant(
+            session, query.order_by(Scan.id.desc()).limit(SUMMARY_SCAN_CAP), tenant_id
+        )
         rows = (await session.execute(query)).scalars().all()
 
     total_findings = 0

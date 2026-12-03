@@ -220,3 +220,55 @@ async def set_session_tenant(session, tenant_id: Optional[int]) -> None:
     if getattr(getattr(bind, "dialect", None), "name", "") != "postgresql":
         return
     await session.execute(text(TENANT_SETTING_SQL), {"tid": str(int(tenant_id))})
+
+
+# Every read path whose result a tenant must not see unfiltered. Kept as a module
+# constant so the startup check below and its test name the same set.
+TENANT_SCOPED_READS = ("get_scan", "list_scans", "count_scans", "summarize_scans")
+
+
+def verify_tenant_wiring() -> Optional[str]:
+    """Check the hosted wiring BEFORE serving, and return a warning when enforcement is partial.
+
+    Two different failures, deliberately handled differently:
+
+    * A read path that does not accept a tenant is a WIRING BUG: tenant mode would
+      serve one customer another's scans, so this raises and the process refuses to
+      start. Asserting it structurally is the honest alternative to documenting the
+      expectation and hoping.
+    * Tenancy over a non-PostgreSQL database is a PARTIAL guarantee: the SQL filter
+      still applies, but row-level security is not there to catch a path somebody
+      forgets later, so isolation rests entirely on every query being written
+      correctly. That is a warning, loudly stated, not a refusal — a refusal would
+      make the SQLite test suite unable to exercise tenant mode at all.
+    """
+    from app.config import settings
+
+    if not settings.tenant_mode:
+        return None
+
+    import inspect
+
+    from app import store
+
+    missing = [
+        name for name in TENANT_SCOPED_READS
+        if "tenant_id" not in inspect.signature(getattr(store, name)).parameters
+    ]
+    if missing:
+        raise RuntimeError(
+            "TENANT_MODE is on but these read paths do not accept a tenant: "
+            f"{', '.join(missing)}. They would serve one tenant another tenant's "
+            "scans. Wire them before starting in tenant mode."
+        )
+
+    from app.db.session import engine
+
+    dialect = getattr(getattr(engine, "dialect", None), "name", "unknown")
+    if dialect != "postgresql":
+        return (
+            f"TENANT_MODE is on but the database dialect is {dialect!r}: row-level "
+            "security is NOT enforced in the database. Isolation rests entirely on "
+            "every query carrying its tenant predicate."
+        )
+    return None

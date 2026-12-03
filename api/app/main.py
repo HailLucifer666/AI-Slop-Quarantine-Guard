@@ -91,6 +91,13 @@ async def _reconcile_loop() -> None:
 async def lifespan(_app: FastAPI):
     """Create tables on startup so the scan API + worker have somewhere to write."""
     await init_db()
+    # Tenant mode claims an isolation guarantee; check the claim before serving, and
+    # refuse to start on an unwired read path (see tenants.verify_tenant_wiring).
+    from app.tenants import verify_tenant_wiring
+
+    warning = verify_tenant_wiring()
+    if warning:
+        logger.warning("hosted-mode warning: %s", warning)
     # Clear anything already stranded by a past worker crash before serving traffic,
     # so the dashboard doesn't open on a stuck "running" scan.
     try:

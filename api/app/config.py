@@ -104,6 +104,10 @@ class Settings(BaseSettings):
     # creation needs a live tenant API key and is counted against that tenant's daily
     # quota — see api_security.tenant_context.
     tenant_mode: bool = False
+    # Where the outbox sends `scan.completed`. Empty is a valid, HONEST configuration:
+    # the dispatcher marks the row dispatched and records "skipped: no destination", so
+    # the row says what happened instead of looking like a delivery that vanished.
+    notify_webhook_url: str = ""
 
     # Scan budgets. There is deliberately no fixed file-count or total-byte cap:
     # SCAN_MEMORY_BUDGET_MB=0 derives the ceiling from available RAM (40%, floor

@@ -676,6 +676,22 @@ def install_shutdown_handlers(stop) -> None:
                 pass
 
 
+async def _drain_outbox() -> list:
+    """One dispatch pass over the outbox, in its own session.
+
+    Defined here rather than inline so the loop body stays readable and so a test can
+    drive exactly one pass without starting the consumer.
+    """
+    from app import store as store_module
+    from app.outbox import dispatch_outbox_once
+
+    # `store.async_session` is the single seam tests replace (see api_security); an
+    # import straight from app.db.session would sidestep it and make this pass a
+    # production DB session in a test that believed it was isolated.
+    async with store_module.async_session() as session:
+        return await dispatch_outbox_once(session)
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -690,6 +706,14 @@ async def run_worker() -> None:
     # process per worker) previously found no tables at all and failed every job.
     assert_server_entrypoint("the worker")
     await init_db()
+
+    # Refuse to run a tenant-mode worker whose read paths are not tenant-scoped, and
+    # warn loudly when the database cannot enforce the isolation being claimed.
+    from app.tenants import verify_tenant_wiring
+
+    wiring_warning = verify_tenant_wiring()
+    if wiring_warning:
+        logger.warning("hosted-mode warning: %s", wiring_warning)
 
     await _recover_startup_state()
 
@@ -725,6 +749,19 @@ async def run_worker() -> None:
                 # The signal arrived while the previous job was finishing; do not
                 # reserve a NEW job we would then abandon.
                 break
+
+            # Outbox: deliver anything a committed scan owes. Its own try/except, so a
+            # receiver that hangs, a handler that raises, or a DB hiccup in the claim
+            # cannot kill the queue consumer. Rows are retried on their own backoff.
+            try:
+                for outcome in await _drain_outbox():
+                    logger.info(
+                        "outbox %s row=%s: %s",
+                        outcome.topic, outcome.row_id, outcome.detail,
+                    )
+            except Exception:  # noqa: BLE001 — never let dispatch stop consumption
+                logger.warning("outbox dispatch pass failed; retrying next loop", exc_info=True)
+
             key, processing_key, raw = await _poll_for_job()
         except RedisUnavailable:
             consecutive_failures += 1
