@@ -14,9 +14,13 @@ the database enforces:
 * `scan_outbox` — side effects staged in the same transaction as the row they belong
   to, dispatched later, retried safely.
 
-ROW-LEVEL SECURITY (PostgreSQL only, and deliberately fail-closed). Policies read
-`current_setting('app.tenant_id', true)`; when the setting is absent the expression is
-NULL and the policy matches NO rows. A pooled connection that forgot to set the tenant
+ROW-LEVEL SECURITY (PostgreSQL only, on DATA tables, deliberately fail-closed).
+Policies read `current_setting('app.tenant_id', true)`; when the setting is absent the
+expression is NULL and the policy matches NO rows. The application MUST set it per
+transaction (`SELECT set_config('app.tenant_id', $1, true)`, see
+`app.tenants.set_session_tenant`) or it will read nothing — which is the correct failure
+direction, but it means RLS is not something a deployment can switch on without also
+setting the tenant on every session. A pooled connection that forgot to set the tenant
 therefore reads nothing rather than everything. `FORCE ROW LEVEL SECURITY` makes the
 table owner subject to the policy too, so a migration or a psql session cannot
 accidentally see across tenants. An administrative process that genuinely needs all
@@ -37,12 +41,13 @@ down_revision = "0002"
 branch_labels = None
 depends_on = None
 
-TENANT_TABLES = ("tenants", "api_keys", "scans", "scan_findings", "scan_outbox")
+# RLS applies to DATA tables only. `tenants` and `api_keys` are the CONTROL plane:
+# authenticating a request means reading api_keys BEFORE any tenant context exists, so a
+# tenant policy there would make login impossible (nobody could read the key that names
+# the tenant). They are protected by the application role instead.
+TENANT_TABLES = ("scans", "scan_findings", "scan_outbox")
 
-# The policy expression per table. `id` on tenants, `tenant_id` everywhere else.
 POLICY_COLUMN = {
-    "tenants": "id",
-    "api_keys": "tenant_id",
     "scans": "tenant_id",
     "scan_findings": "tenant_id",
     "scan_outbox": "tenant_id",
@@ -105,6 +110,7 @@ def upgrade() -> None:
         sa.Column("payload", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=True),
         sa.Column("next_attempt_at", sa.DateTime(), nullable=True),
+        sa.Column("claimed_until", sa.DateTime(), nullable=True),
         sa.Column("dispatched_at", sa.DateTime(), nullable=True),
         sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("last_error", sa.Text(), nullable=True),
@@ -141,10 +147,12 @@ def _enable_rls() -> None:
         column = POLICY_COLUMN[table]
         bind.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         bind.exec_driver_sql(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+        # Literal, not a bound parameter: `exec_driver_sql` hands the string to the
+        # DBAPI untouched, and asyncpg expects $1 — `%(table)s` fails there. The value
+        # comes from this module's constant tuple, never from input.
         exists = bind.exec_driver_sql(
             "SELECT 1 FROM pg_policies WHERE schemaname = current_schema() "
-            "AND tablename = %(table)s AND policyname = 'tenant_isolation'",
-            {"table": table},
+            f"AND tablename = '{table}' AND policyname = 'tenant_isolation'"
         ).first()
         if exists:
             continue

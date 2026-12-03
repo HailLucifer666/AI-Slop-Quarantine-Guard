@@ -15,6 +15,13 @@ What "applied" means, precisely: one confirmed false positive moves its stratum 
 ``tp`` to ``fp`` — the decision happened, and it was wrong. That is the honest
 accounting; deleting the sample would turn a 97% rule into a 100% rule by forgetting.
 
+SCOPE, stated so the docstring is not ahead of the code: this module COMPUTES the
+adjusted ledger and returns it. The API adjudication endpoint audits breaker events, and
+publishing the adjusted numbers into the file the gate reads is the scoreboard's
+``--write-metrics`` step (a server must not write repo files). Until that publish runs,
+a confirmed false positive has been recorded and audited but has not changed a block
+decision.
+
 The circuit breaker is a consequence, not a separate mechanism: ``stratum_passes_lcb``
 is recomputed after every apply, and a stratum that used to clear the floor and no
 longer does gets a ``BreakerEvent``. The caller writes an AuditLog row for each event,
@@ -60,6 +67,7 @@ class DismissalFact:
     status: str
     rule_id: str = ""
     input_class: str = ""
+    fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -126,9 +134,18 @@ def recalibrate(
     }
     applied = 0
     unattributed = 0
+    seen: set = set()
     for fact in facts:
         if fact.status != "confirmed_fp":
             continue
+        # One finding can only be wrong once. Rows written before the unique
+        # constraint existed could repeat a fingerprint; counting each of them would
+        # let a duplicate subtract several true positives for one false one.
+        identity = (fact.fingerprint, fact.rule_id, fact.input_class)
+        if fact.fingerprint and identity in seen:
+            continue
+        if fact.fingerprint:
+            seen.add(identity)
         if not fact.rule_id:
             unattributed += 1
             continue

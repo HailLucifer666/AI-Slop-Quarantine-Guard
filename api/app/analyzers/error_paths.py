@@ -43,6 +43,21 @@ def _handler_name(handler: ast.ExceptHandler) -> str:
     return "?"
 
 
+_OPTIONAL_IMPORT = frozenset({"ImportError", "ModuleNotFoundError"})
+
+
+def _is_optional_import_fallback(handler: ast.ExceptHandler) -> bool:
+    """`try: import x / except ImportError: pass` is the documented optional idiom."""
+    if handler.type is None:
+        return False
+    nodes = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    names = {
+        node.id if isinstance(node, ast.Name) else getattr(node, "attr", "")
+        for node in nodes
+    }
+    return bool(names) and names <= _OPTIONAL_IMPORT
+
+
 def _is_silent(body: List[ast.stmt]) -> bool:
     if len(body) != 1:
         return False
@@ -74,6 +89,8 @@ async def check_error_paths(diff: str, repo_context: dict) -> List[Finding]:
             if not isinstance(node, ast.ExceptHandler):
                 continue
             if not _is_silent(node.body):
+                continue
+            if _is_optional_import_fallback(node):
                 continue
             caught = _handler_name(node)
             snippet = lines[node.lineno - 1].strip() if node.lineno <= len(lines) else path

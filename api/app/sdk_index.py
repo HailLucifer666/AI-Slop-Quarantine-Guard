@@ -556,6 +556,9 @@ class WheelSurface:
     top_level: FrozenSet[str] = frozenset()
     namespaces: FrozenSet[str] = frozenset()
     failed: Tuple[str, ...] = ()
+    # Dotted module names whose file could not be read/parsed. A name missing because
+    # its MODULE failed is not missing from the wheel — resolve must refuse, not accuse.
+    failed_modules: FrozenSet[str] = frozenset()
 
     def module(self, dotted: str) -> Optional[ModuleSurface]:
         return self.modules.get(dotted)
@@ -597,6 +600,10 @@ class WheelSurface:
             return Resolution("unknown")  # bound at module level, but not callable surface
         if f"{module}.{name}" in self.modules:
             return Resolution("present", f"{module}.{name}", name)
+        if f"{module}.{name}" in self.failed_modules:
+            # The submodule exists in the archive but could not be parsed. Absence
+            # cannot be claimed from a surface we failed to read.
+            return Resolution("unknown")
         return Resolution("absent")
 
     def class_method(
@@ -952,6 +959,9 @@ def surface_from_wheel_bytes(
                 continue
             modules[dotted] = _module_surface(tree, dotted, is_package)
 
+    failed_modules = frozenset(
+        mapped[0] for mapped in (_module_path(member) for member in failed) if mapped
+    )
     top_level = frozenset(dotted for dotted in modules if "." not in dotted)
     namespaces = frozenset(
         dotted.split(".")[0] for dotted in modules
@@ -966,4 +976,5 @@ def surface_from_wheel_bytes(
         top_level=top_level,
         namespaces=namespaces,
         failed=tuple(failed[:20]),
+        failed_modules=failed_modules,
     )

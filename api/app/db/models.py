@@ -150,6 +150,12 @@ class FindingDismissal(Base):
     evidence with nowhere to go, and ``recalibrate`` reports it as unattributed.
     """
     __tablename__ = "finding_dismissals"
+    __table_args__ = (
+        # ONE record per finding. Idempotency on the actor alone let two reporters
+        # create two rows for the same finding, and two adjudicated rows would subtract
+        # two true positives for one false one (independent review, 2026-12-03).
+        UniqueConstraint("scan_id", "fingerprint", name="uq_finding_dismissals_scan_fp"),
+    )
 
     id = Column(Integer, primary_key=True)
     scan_id = Column(Integer, nullable=False, index=True)
@@ -281,6 +287,10 @@ class ScanOutbox(Base):
     payload = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     next_attempt_at = Column(DateTime, nullable=True)
+    # A claim is a LEASE, not just a read. Without it two workers can both select the
+    # same due row and both dispatch it — the FOR UPDATE lock dies when the selecting
+    # transaction ends (independent review, 2026-12-03).
+    claimed_until = Column(DateTime, nullable=True)
     dispatched_at = Column(DateTime, nullable=True)
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(Text, nullable=True)

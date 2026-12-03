@@ -635,7 +635,6 @@ async def create_dismissal(
                     and_(
                         FindingDismissal.scan_id == scan_id,
                         FindingDismissal.fingerprint == fingerprint,
-                        FindingDismissal.actor == actor,
                     )
                 )
             )
@@ -720,6 +719,7 @@ async def dismissal_facts() -> list[dict]:
                 "status": row.adjudication_status,
                 "rule_id": row.rule_id or "",
                 "input_class": row.input_class or "",
+                "fingerprint": row.fingerprint or "",
             }
             for row in rows
         ]

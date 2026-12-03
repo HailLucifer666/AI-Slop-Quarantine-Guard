@@ -141,6 +141,7 @@ async def adjudicate(
             status=item["status"],
             rule_id=item["rule_id"],
             input_class=item["input_class"],
+            fingerprint=item.get("fingerprint", ""),
         )
         for item in await dismissal_facts()
     ]

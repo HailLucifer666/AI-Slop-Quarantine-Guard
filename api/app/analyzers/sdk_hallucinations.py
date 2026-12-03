@@ -39,6 +39,7 @@ from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, 
 
 from app.sdk_index import (
     FunctionSignature,
+    PinResolution,
     PinnedDistribution,
     SurfaceUnavailable,
     WheelSurface,
@@ -519,7 +520,7 @@ def _walk_scope(nodes: Sequence[ast.AST]) -> Iterator[ast.AST]:
 
 
 def _module_env(
-    tree: ast.Module, path: str, pins: Mapping[str, PinnedDistribution],
+    tree: ast.Module, path: str, pins: PinResolution,
     surfaces: _Surfaces, local_roots: Set[str],
 ) -> Dict[str, TypeBinding]:
     """Bindings module-level imports carry into every function scope."""
@@ -603,7 +604,7 @@ def _snippet(sources: Mapping[str, List[str]], path: str, line: int) -> str:
 def _import_findings(
     path: str,
     bindings: Sequence[ImportBinding],
-    pins: Mapping[str, PinnedDistribution],
+    pins: PinResolution,
     surfaces: _Surfaces,
     local_roots: Set[str],
     changed: Set[Tuple[str, int]],
@@ -664,7 +665,7 @@ def _import_findings(
 def _call_findings(
     path: str,
     tree: ast.Module,
-    pins: Mapping[str, PinnedDistribution],
+    pins: PinResolution,
     surfaces: _Surfaces,
     local_roots: Set[str],
     changed: Set[Tuple[str, int]],
@@ -914,12 +915,12 @@ async def check_sdk_hallucinations(diff: str, repo_context: dict) -> List[Findin
     findings: List[Finding] = []
     for path, bindings in imports_by_file.items():
         findings += _import_findings(
-            path, bindings, resolution.pins, surfaces, local_roots, changed, sources,
+            path, bindings, resolution, surfaces, local_roots, changed, sources,
             skipped,
         )
     for path, tree in trees.items():
         findings += _call_findings(
-            path, tree, resolution.pins, surfaces, local_roots, changed, sources,
+            path, tree, resolution, surfaces, local_roots, changed, sources,
             skipped,
         )
     _disclose(repo_context, skipped, resolution)

@@ -10,6 +10,12 @@
  * * a named root allowlist (`lib/proxyPath`) — not an open relay;
  * * an explicit method set — the dashboard never needs HEAD/OPTIONS/TRACE forwarded.
  *
+ * WHAT THIS DOES NOT DO: it authenticates the dashboard to the API; it does not
+ * authenticate the CALLER to the dashboard. Anyone who can reach this route can use the
+ * server's credential. Until server-side sessions land (the auth wave), deploy the
+ * dashboard behind the platform's auth proxy — the same requirement the localStorage
+ * demo gate already implies.
+ *
  * `runtime = "nodejs"` because streaming bodies and SSE are not supported on the edge
  * runtime in the same way, and this app is deployed as a Node server.
  */

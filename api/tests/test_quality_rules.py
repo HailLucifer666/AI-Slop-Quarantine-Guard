@@ -361,3 +361,17 @@ def test_module_name_derivation(path, expected):
     from app.analyzers.local_imports import module_name
 
     assert module_name(path) == expected
+
+
+def test_an_optional_import_fallback_is_not_an_error_path():
+    """`try: import x / except ImportError: pass` is the optional-dependency idiom —
+    SQG011's own refusal logic treats it as legitimate."""
+    findings = _run(check_error_paths, {
+        "app/io.py": (
+            "try:\n"
+            "    import rapidjson\n"
+            "except ImportError:\n"
+            "    pass\n"
+        ),
+    })
+    assert findings == []

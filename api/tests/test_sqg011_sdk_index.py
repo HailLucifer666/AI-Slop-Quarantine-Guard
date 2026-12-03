@@ -535,3 +535,15 @@ def test_a_pure_python_wheel_is_preferred_over_a_platform_wheel():
     result = _fetch(handler)
     assert isinstance(result, WheelSurface)
     assert result.wheel_url.endswith("pure.whl")
+
+
+def test_a_submodule_that_failed_to_parse_is_unknown_not_absent():
+    """`from pkg import sub` where pkg/sub.py did not parse: the file exists but its
+    surface could not be read, so absence cannot be claimed (independent review)."""
+    surface = _surface({
+        "sdk/__init__.pyi": "",
+        "sdk/sub.py": "def broken(:\n",  # SyntaxError
+    })
+    assert "sdk/sub.py" in surface.failed
+    assert "sdk.sub" in surface.failed_modules
+    assert surface.resolve("sdk", "sub").kind == "unknown"

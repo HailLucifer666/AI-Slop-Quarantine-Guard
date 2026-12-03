@@ -12,9 +12,15 @@ Dispatch is a separate reader:
 * on success, stamp `dispatched_at`;
 * on failure, increment `attempts` and schedule a backoff.
 
-On PostgreSQL the claim is `FOR UPDATE SKIP LOCKED`, so two workers cannot dispatch the
-same row. SQLite has no such clause and a single writer, so the plain claim is correct
-there; the difference is stated rather than hidden.
+The claim is an `UPDATE ... SET claimed_until = now + lease ... RETURNING id`, atomic on
+both SQLite (3.35+) and PostgreSQL — a plain `FOR UPDATE SKIP LOCKED` releases its lock
+when the selecting transaction ends, which let two workers dispatch the same row
+(independent review, 2026-12-03). A worker that dies mid-dispatch leaves an expired
+lease and the row is claimed again.
+
+NOT YET WIRED: the worker loop does not run a dispatcher, so nothing consumes
+`claim_due` in production. The helpers and their tests are the substrate; the consumer
+lands with the hosted-mode work.
 
 Delivery is at-least-once. A crash between dispatch and the `dispatched_at` stamp will
 re-send, which is why a consumer must be idempotent on the payload's id — the standard
@@ -28,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterable, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 # Caps the schedule so a permanently failing row does not push its next attempt past
 # any useful horizon; 1h, 2h, 4h … max 6h.
@@ -61,32 +67,47 @@ async def stage(session, topic: str, payload: dict, tenant_id: Optional[int] = N
     ))
 
 
-async def claim_due(session, *, limit: int = 50, topic: Optional[str] = None) -> List[OutboxRow]:
-    """Rows that are due now, oldest first. Does not mark them; the caller owns that.
+async def claim_due(
+    session, *, limit: int = 50, topic: Optional[str] = None,
+    lease_seconds: int = 60,
+) -> List[OutboxRow]:
+    """Claim due rows by LEASE and return them. Commits the claim itself.
 
-    Commits nothing: the caller decides when the dispatch result is durable.
+    A plain `SELECT ... FOR UPDATE SKIP LOCKED` is not enough: the row lock is released
+    the moment the selecting transaction ends, and the dispatch result is written in a
+    later transaction — so two workers could dispatch the same row. The claim is
+    therefore an `UPDATE ... SET claimed_until = now + lease ... RETURNING id`, which is
+    atomic per row on both SQLite (3.35+) and PostgreSQL. A worker that dies mid-dispatch
+    leaves an expired lease, and the row becomes claimable again.
     """
     from app.db.models import ScanOutbox
 
     now = datetime.utcnow()
-    statement = (
-        select(ScanOutbox)
-        .where(
-            ScanOutbox.dispatched_at.is_(None),
-            (ScanOutbox.next_attempt_at.is_(None))
-            | (ScanOutbox.next_attempt_at <= now),
-        )
-        .order_by(ScanOutbox.id)
-        .limit(limit)
-    )
+    due = [
+        ScanOutbox.dispatched_at.is_(None),
+        (ScanOutbox.next_attempt_at.is_(None)) | (ScanOutbox.next_attempt_at <= now),
+        (ScanOutbox.claimed_until.is_(None)) | (ScanOutbox.claimed_until <= now),
+    ]
+    candidates = select(ScanOutbox.id).where(*due).order_by(ScanOutbox.id).limit(limit)
     if topic is not None:
-        statement = statement.where(ScanOutbox.topic == topic)
-    bind = getattr(session, "bind", None)
-    if getattr(getattr(bind, "dialect", None), "name", "") == "postgresql":
-        # Two workers must not dispatch the same row. SKIP LOCKED is a PG feature;
-        # SQLite has a single writer, so the plain claim is correct there.
-        statement = statement.with_for_update(skip_locked=True)
-    rows = (await session.execute(statement)).scalars().all()
+        candidates = candidates.where(ScanOutbox.topic == topic)
+    ids = list((await session.execute(candidates)).scalars())
+    if not ids:
+        await session.commit()
+        return []
+
+    claim = (
+        update(ScanOutbox)
+        .where(ScanOutbox.id.in_(ids), *due)
+        .values(claimed_until=now + timedelta(seconds=lease_seconds))
+        .returning(ScanOutbox.id)
+    )
+    claimed_ids = list((await session.execute(claim)).scalars())
+    await session.commit()
+
+    rows = (await session.execute(
+        select(ScanOutbox).where(ScanOutbox.id.in_(claimed_ids)).order_by(ScanOutbox.id)
+    )).scalars().all()
     claimed: List[OutboxRow] = []
     for row in rows:
         try:

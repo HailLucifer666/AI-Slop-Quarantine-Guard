@@ -197,3 +197,26 @@ async def list_tenants(session) -> list[dict]:
         }
         for row in rows
     ]
+
+
+# Transaction-local: `set_config(..., true)` is scoped to the current transaction, so a
+# pooled connection cannot leak one tenant's setting into the next request.
+TENANT_SETTING_SQL = "SELECT set_config('app.tenant_id', :tid, true)"
+
+
+async def set_session_tenant(session, tenant_id: Optional[int]) -> None:
+    """Apply the tenant to the CURRENT PostgreSQL transaction. No-op on SQLite.
+
+    PostgreSQL row-level security reads `current_setting('app.tenant_id')`; without this
+    call a tenant-scoped query returns ZERO rows (the policy is fail-closed) and an
+    insert fails the WITH CHECK. SQLite has no RLS, so the call is deliberately inert
+    there rather than pretending.
+    """
+    from sqlalchemy import text
+
+    if tenant_id is None:
+        return
+    bind = getattr(session, "bind", None)
+    if getattr(getattr(bind, "dialect", None), "name", "") != "postgresql":
+        return
+    await session.execute(text(TENANT_SETTING_SQL), {"tid": str(int(tenant_id))})

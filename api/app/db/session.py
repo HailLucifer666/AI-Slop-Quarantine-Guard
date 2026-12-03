@@ -96,6 +96,10 @@ _ADDED_COLUMNS = (
     ("scans", "ingested_at", "TIMESTAMP"),
     ("scans", "engine_versions_json", "TEXT"),
     ("scans", "suppressed_json", "TEXT"),
+    # Wave 4. A database created before the tenancy model would otherwise fail every
+    # scan query with "no such column" — create_all does not ALTER an existing table,
+    # and most deployments never run Alembic.
+    ("scans", "tenant_id", "INTEGER"),
 )
 
 
@@ -121,6 +125,11 @@ async def init_db():
                     )
             except Exception:
                 pass  # column already exists — the savepoint contained the abort
+        # The insert path filters by tenant on hosted deployments; an index created
+        # here is idempotent and works on SQLite and PostgreSQL alike.
+        await conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_scans_tenant_id ON scans (tenant_id)"
+        )
         # State which database is live, in absolute terms. When the API and worker
         # disagree about this path the dashboard silently serves another file's rows,
         # so it must be greppable in the logs of both processes.

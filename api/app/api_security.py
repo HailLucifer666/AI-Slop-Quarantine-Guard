@@ -119,6 +119,11 @@ async def tenant_context(x_api_key: str = Header(default="")) -> Optional[dict]:
     as "no tenant". In tenant mode the key is mandatory: 401 for unknown/revoked,
     429 for a quota that is already spent. Refusing BEFORE the scan is enqueued is the
     point — a scan rejected after the fact would still have cloned a repository.
+
+    KNOWN BOUND: the count and the insert are separate transactions, so N concurrent
+    requests can pass a quota with one slot left. The overrun is bounded by concurrency;
+    closing it needs an atomic counter (Redis INCR) as the authoritative gate, which is
+    deferred with the rest of the hosted-mode work.
     """
     if not settings.tenant_mode:
         return None
@@ -150,3 +155,16 @@ async def tenant_context(x_api_key: str = Header(default="")) -> Optional[dict]:
                 ),
             )
         return tenant
+
+
+async def require_scan_auth(x_api_key: str = Header(default="")) -> Optional[dict]:
+    """Authorize scan creation: tenant key when tenancy is on, API key otherwise.
+
+    The two credentials cannot be required together. `settings.api_key` is mandatory
+    outside development, and a tenant key is a DIFFERENT secret, so requiring both on
+    the same header would 401 every request (found in independent review, 2026-12-03).
+    """
+    if settings.tenant_mode:
+        return await tenant_context(x_api_key=x_api_key)
+    await require_api_key(x_api_key)
+    return None

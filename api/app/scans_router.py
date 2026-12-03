@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.api_security import rate_limit, require_api_key, tenant_context
+from app.api_security import rate_limit, require_api_key, require_scan_auth
 from app.config import settings
 from app.ingest import IngestError, upload_directory, validate_clone_url
 from app.queue import enqueue_scan
@@ -51,8 +51,8 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MULTIPART_ENVELOPE_SLACK_BYTES = 1024 * 1024  # 1 MiB
 
 
-@router.post("", status_code=202, dependencies=[Depends(require_api_key), Depends(rate_limit)])
-async def start_scan(request: Request, tenant=Depends(tenant_context)):
+@router.post("", status_code=202, dependencies=[Depends(rate_limit)])
+async def start_scan(request: Request, tenant=Depends(require_scan_auth)):
     """Create a scan and enqueue it. Branches on content-type: multipart = zip upload."""
     content_type = request.headers.get("content-type", "")
 

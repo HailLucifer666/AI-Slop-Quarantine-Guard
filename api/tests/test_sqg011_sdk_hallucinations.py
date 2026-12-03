@@ -397,3 +397,23 @@ def test_the_distribution_cap_is_disclosed_not_silent():
     ctx = _ctx({"requirements.txt": pins, "app/main.py": imports})
     _run(ctx)
     assert "sqg011_distribution_cap" in _codes(ctx)
+
+
+def test_an_alias_mapped_import_is_not_reported_as_unpinned():
+    """`import yaml` resolves to PyYAML; using raw pins.get() skipped the alias table
+    and reported the import as unpinned AFTER its wheel had been fetched."""
+    wheel = _wheel_stub({"yaml/__init__.pyi": "def safe_load(stream): ...\n"})
+    surface = surface_from_wheel_bytes(wheel, "pyyaml", "6.0.1")
+    ctx = _ctx(
+        {"requirements.txt": "PyYAML==6.0.1\n", "app/m.py": "from yaml import safe_load\n"},
+        result=surface,
+    )
+    assert _run(ctx) == []
+    assert "sqg011_unpinned_imports" not in _codes(ctx)
+
+
+def test_a_submodule_that_failed_to_parse_is_not_an_import_finding():
+    wheel = _wheel_stub({"sdk/__init__.pyi": "", "sdk/sub.py": "def broken(:\n"})
+    surface = surface_from_wheel_bytes(wheel, "sdk", "1.0.0")
+    ctx = _ctx({**PINNED, "app/m.py": "from sdk import sub\n"}, result=surface)
+    assert _run(ctx) == []

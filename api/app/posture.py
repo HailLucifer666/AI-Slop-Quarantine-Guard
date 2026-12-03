@@ -15,11 +15,18 @@ from __future__ import annotations
 
 from typing import Any
 
-# Tables the tenancy model expects to be protected. Kept explicit so a new tenant table
-# added without RLS shows up as a missing row rather than being silently omitted.
-TENANT_SCOPED_TABLES = ("tenants", "api_keys", "scans", "scan_findings", "scan_outbox")
+# Tables RLS protects. DATA tables only: `tenants` and `api_keys` are the control
+# plane and must be readable before a tenant context exists (authenticating a request
+# means looking the key up first), so a policy there would make login impossible.
+# Kept explicit so a new data table added without RLS shows up as a missing row.
+TENANT_SCOPED_TABLES = ("scans", "scan_findings", "scan_outbox")
 
-POSTURE_SQL = """
+# Built from the module's constant tuple, never from input, so it can be inlined.
+# `exec_driver_sql` does NOT translate `%(name)s` — asyncpg needs `$1` — so a bound
+# parameter here would work on SQLite (unused) and fail on the one dialect this runs on.
+_POSTURE_TABLE_LIST = ", ".join(f"'{name}'" for name in TENANT_SCOPED_TABLES)
+
+POSTURE_SQL = f"""
 SELECT
     c.relname                                   AS table_name,
     c.relrowsecurity                            AS rls_enabled,
@@ -33,7 +40,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema()
   AND c.relkind = 'r'
-  AND c.relname = ANY(%(tables)s)
+  AND c.relname IN ({_POSTURE_TABLE_LIST})
 ORDER BY c.relname
 """
 
@@ -63,9 +70,7 @@ async def rls_posture(connection: Any) -> dict:
     if dialect != "postgresql":
         return unsupported(dialect or "unknown")
 
-    rows = (await connection.exec_driver_sql(
-        POSTURE_SQL, {"tables": list(TENANT_SCOPED_TABLES)}
-    )).fetchall()
+    rows = (await connection.exec_driver_sql(POSTURE_SQL)).fetchall()
     observed = {
         row[0]: {
             "table": row[0],

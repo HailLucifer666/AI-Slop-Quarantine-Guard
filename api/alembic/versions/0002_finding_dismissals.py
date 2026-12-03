@@ -44,6 +44,11 @@ def upgrade() -> None:
         sa.Column("adjudicator", sa.String(length=120), nullable=True),
         sa.Column("adjudicated_at", sa.DateTime(), nullable=True),
         sa.Column("adjudication_note", sa.Text(), nullable=True),
+        # Idempotency is (scan_id, fingerprint): one finding, one dismissal record, no
+        # matter how many reporters click. Actor-keyed idempotency would let the same
+        # false positive be counted twice in calibration.
+        sa.UniqueConstraint("scan_id", "fingerprint",
+                            name="uq_finding_dismissals_scan_fp"),
     )
     op.create_index(
         "ix_finding_dismissals_scan_id", "finding_dismissals", ["scan_id"]
