@@ -17,7 +17,6 @@ exactly the problem this work exists to remove.
 """
 
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -111,10 +110,28 @@ class EngineStatus:
             "name": self.name,
             "available": self.available,
             "version": self.version,
-            "binary": os.path.basename(self.path) if self.path else None,
+            "binary": binary_name(self.path),
             "error": self.error_kind,
             "rules": list(ENGINES_BY_NAME[self.name].rules) if self.name in ENGINES_BY_NAME else [],
         }
+
+
+def binary_name(path: Optional[str]) -> Optional[str]:
+    """The executable's name, whatever shape the path has.
+
+    `os.path.basename` splits on the HOST's separator only. On Linux a Windows path
+    (`C:\\\\Users\\\\<name>\\\\AppData\\\\...\\\\semgrep.exe`) contains no `/`, so it came back
+    WHOLE and /api/health published the account and the directory — the exact leak this
+    redaction exists to prevent. It was invisible on Windows, where `ntpath` accepts both
+    separators, and CI found it on 2026-12-04: the health-route test passed on Windows and
+    failed on Linux, the only place the two separators differ.
+
+    Split on both, always: the published value must not be a path regardless of which OS
+    produced it.
+    """
+    if not path:
+        return None
+    return re.split(r"[\\/]", path.rstrip("\\/"))[-1] or None
 
 
 def _parse_version(banner: str) -> Optional[str]:
