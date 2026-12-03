@@ -75,3 +75,10 @@ export const GET = handle
 export const POST = handle
 export const PATCH = handle
 export const DELETE = handle
+
+/**
+ * Exported so the method guard is testable. Next returns 405 for an unexported verb on
+ * its own, but the guard inside `handle` is what protects this module if a future edit
+ * exports another verb — and an untested guard is not a guard.
+ */
+export const proxyRequest = handle
