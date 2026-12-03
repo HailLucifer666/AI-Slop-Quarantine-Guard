@@ -59,12 +59,16 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
         # No network: SQG010 must report the ref as unverified, never as 404.
         return Existence.UNKNOWN
 
+    async def unknown_oci_tag(_registry, _repository, _tag, _client=None):
+        return Existence.UNKNOWN
+
     stubs: Dict[str, Callable[..., Any]] = {
         "check_exists": unknown_existence,
         "query_batch": no_vuln_data,
         "fetch_license": no_license_data,
         "created_fn": no_registry_age,
         "verify_action_ref": unknown_action_ref,
+        "verify_oci_tag": unknown_oci_tag,
     }
     # The set comes from scan.py, not from this dict: a boundary added there and not
     # stubbed here would silently fall back to the LIVE client, which is exactly how

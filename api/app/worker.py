@@ -25,7 +25,7 @@ from app.analyzers.licenses import check_licenses
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
-from app.registries import check_action_ref
+from app.registries import check_action_ref, verify_oci_tag
 from app.analyzers.base import CoverageIssue, finalize
 from app.redaction import configure_redacting_logging, sanitize_url_origin
 from app.checks import (
@@ -51,7 +51,7 @@ from app.coverage import (
     take_census,
 )
 from app.analyzers.ast_ctx import BoundedAstCache
-from app.analyzers.ci_supply_chain import check_ci_supply_chain
+from app.analyzers.supply_chain import check_supply_chain
 from app.db.session import init_db
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
@@ -251,6 +251,7 @@ async def _run_pr_analysis(
         "check_exists": cached_existence,
         "created_fn": cached_registry_created,
         "verify_action_ref": check_action_ref,
+        "verify_oci_tag": verify_oci_tag,
         # Same inputs a whole-repo scan gets, so the two paths cannot disagree about
         # what a rule can see.
         "files": bundle.files,
@@ -273,7 +274,7 @@ async def _run_pr_analysis(
         ("SQG005", lambda ctx: check_licenses(diff_text, ctx, fetch_license=cached_license)),
         ("SQG007", lambda ctx: check_typosquat(diff_text, ctx)),
         ("SQG009", lambda ctx: check_simplify(diff_text, ctx)),
-        ("SQG010", lambda ctx: check_ci_supply_chain(diff_text, ctx)),
+        ("SQG010", lambda ctx: check_supply_chain(diff_text, ctx)),
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.
