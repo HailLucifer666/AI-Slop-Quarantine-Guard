@@ -132,6 +132,10 @@ class _Skipped:
     optional: Set[str] = field(default_factory=set)
     open_surfaces: Dict[str, str] = field(default_factory=dict)
     missing_modules: Set[str] = field(default_factory=set)
+    # A surface that declares a MODULE-LEVEL callable whose first parameter is `self`.
+    # That cannot be a module function: the extractor captured a method (or a metaclass
+    # hook), so the signature describes a different callable than the one being called.
+    method_shaped: Dict[str, str] = field(default_factory=dict)
     unresolved_calls: int = 0
     tolerant_calls: int = 0
     # Reach counters. They exist so a measurement run (Gate G3) can report how much of
@@ -484,7 +488,7 @@ def _resolve_callee(
 
 
 def _signature_for(
-    kind: str, binding: TypeBinding, surfaces: _Surfaces
+    kind: str, binding: TypeBinding, surfaces: _Surfaces, skipped: "_Skipped"
 ) -> Optional[FunctionSignature]:
     surface = surfaces.get(binding.wheel)
     if surface is None:
@@ -497,7 +501,27 @@ def _signature_for(
         return cls.init
     if kind == "function":
         module = surface.module(binding.module)
-        return module.functions.get(binding.name) if module else None
+        signature = module.functions.get(binding.name) if module else None
+        # A module-level function cannot take `self` first. When the recorded first
+        # parameter IS `self`, the extractor captured a method or a metaclass hook, so
+        # the signature belongs to a different callable than the one at the call site —
+        # judging its keywords accuses working code.
+        #
+        # This is the defect the Gate G3 re-run found on 2026-12-04:
+        # `TypedDict("Name", {...}, total=False)` is valid (the metaclass `__call__`
+        # takes `total`), the typing-extensions surface recorded `TypedDict` as a
+        # function `(self, args)`, and fourteen valid calls in openai-python were
+        # reported as TypeErrors. Refusing is the only honest answer — the callable's
+        # real signature is not in the surface. Written as a property of the SURFACE,
+        # not a list of libraries, so any extraction artefact of this shape is refused.
+        if signature is not None and signature.params[:1] == ("self",):
+            skipped.method_shaped.setdefault(
+                f"{binding.wheel}.{binding.name}",
+                f"'{binding.name}' in {binding.wheel} is recorded as a module function "
+                "whose first parameter is 'self'",
+            )
+            return None
+        return signature
     if kind == "method":
         return surface.class_method(binding.module, binding.owner, binding.name)
     if kind == "instance_call":
@@ -706,7 +730,7 @@ def _call_findings(
                 skipped.unresolved_calls += 1
                 continue
             display, binding, kind = resolved
-            signature = _signature_for(kind, binding, surfaces)
+            signature = _signature_for(kind, binding, surfaces, skipped)
             if signature is None:
                 continue
             surface = surfaces.get(binding.wheel)
@@ -795,6 +819,15 @@ def _disclose(repo_context: dict, skipped: _Skipped, resolution) -> None:
             repo_context, "sqg011_module_not_extracted",
             f"module(s) named by an import were not in the wheel: {names}",
             tuple(sorted(skipped.missing_modules)[:10]),
+        )
+    if skipped.method_shaped:
+        names = ", ".join(sorted(skipped.method_shaped)[:8])
+        report_coverage_issue(
+            repo_context, "sqg011_method_shaped_signature",
+            f"signature(s) could not be judged because the surface records a "
+            f"module-level callable taking 'self' (a method or metaclass hook was "
+            f"captured, so the real signature is unknown): {names}",
+            tuple(sorted(skipped.method_shaped)[:10]),
         )
     if skipped.tolerant_calls:
         report_coverage_issue(

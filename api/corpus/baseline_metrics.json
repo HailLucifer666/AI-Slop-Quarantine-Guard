@@ -80,6 +80,13 @@
     },
     {
       "rule_id": "SQG011",
+      "input_class": "python_function_kwarg",
+      "tp": 1,
+      "fp": 0,
+      "precision": 1.0
+    },
+    {
+      "rule_id": "SQG011",
       "input_class": "python_import_symbol",
       "tp": 1,
       "fp": 0,

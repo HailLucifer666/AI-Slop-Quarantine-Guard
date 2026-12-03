@@ -331,6 +331,33 @@ EXPECTATIONS: List[Expectation] = [
         ),
     ),
     Expectation(
+        fixture="sdk-invented-function-kwarg",
+        why="A plain module-level factory called with a keyword it does not declare. "
+            "This is the positive control for `sdk-method-shaped-signature`: without it, "
+            "a rule that refused every function call would look like a fix.",
+        must_find={"SQG011": 1},
+        min_confidence={"SQG011": "CERTAIN"},
+        mutation="sdk-invented-function-kwarg_mutated",
+        decisions=(
+            DecisionExpectation(
+                rule_id="SQG011",
+                file="app.py",
+                anchor="max_output_tokens",
+                input_class="python_function_kwarg",
+                tier="PROVEN",
+            ),
+        ),
+    ),
+    Expectation(
+        fixture="sdk-method-shaped-signature",
+        why="REFUSAL (the 14-call false positive from the 2026-12-04 G3 re-run): the "
+            "pinned surface records `SpecialForm` as a module-level callable taking "
+            "`self`, which the real case (`TypedDict(..., total=False)` in "
+            "openai-python) surfaces because the extractor captured a metaclass hook. "
+            "The signature in the surface is not the signature at the call site, so the "
+            "rule must disclose a coverage gap rather than accuse.",
+    ),
+    Expectation(
         fixture="sdk-open-surface",
         why="REFUSAL: open_sdk wildcard-imports its implementation, so its namespace "
             "cannot be enumerated. Absence from an open surface proves nothing and the "
