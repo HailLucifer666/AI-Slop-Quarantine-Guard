@@ -81,3 +81,31 @@ async def rate_limit(request: Request) -> None:
     # an expire() failure skipped the check entirely for that request.
     if over_limit:
         raise HTTPException(status_code=429, detail="rate limit exceeded; try again shortly")
+
+
+async def require_adjudicator(
+    x_admin_key: str = Header(default=""),
+    x_actor: str = Header(default=""),
+) -> str:
+    """The adjudication role, expressed as a credential — and refusing when unset.
+
+    Wave 4 brings real identity (tenants, users, sessions). Until then a role has to be
+    carried by *something the caller cannot forge*, and a header is only trustworthy if
+    it is compared against a secret we hold. So the admin key IS the security-admin
+    role, in a header of its own — the scan API key is a different credential with a
+    different blast radius.
+
+    Unset key → 503, never open. An unconfigured role gate that silently allows
+    everyone is the same defect as a denylist that matches nothing.
+    """
+    expected = settings.admin_api_key
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="adjudication is not configured (ADMIN_API_KEY is unset)",
+        )
+    if not hmac.compare_digest(x_admin_key, expected):
+        raise HTTPException(
+            status_code=403, detail="adjudication requires the admin credential"
+        )
+    return (x_actor.strip() or "admin")[:120]

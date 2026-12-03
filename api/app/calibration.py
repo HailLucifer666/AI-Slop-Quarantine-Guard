@@ -29,7 +29,9 @@ is true.
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 from app.analyzers.base import (
@@ -202,6 +204,19 @@ def is_block_eligible(
         and not has_material_coverage_gap(coverage, finding.rule_id)
         and ledger.stratum_passes_lcb(finding.rule_id, finding.input_class, cfg)
     )
+
+
+def default_metrics_path() -> str:
+    """Where the committed ledger lives — one definition for the CLI and the API.
+
+    Two copies of this lookup already existed once (the CLI's private helper), and the
+    API's adjudication endpoint had a third, wrong one. The env override exists so a
+    deployment can point at a mounted ledger without a rebuild.
+    """
+    configured = os.environ.get("SQG_BASELINE_METRICS")
+    if configured:
+        return configured
+    return str(Path(__file__).resolve().parents[1] / "corpus" / "baseline_metrics.json")
 
 
 def load_baseline_metrics(path: str) -> CalibrationLedger:

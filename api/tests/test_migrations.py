@@ -30,6 +30,9 @@ EXPECTED_TABLES = {
     "scans",
     "worker_heartbeat",
     "app_settings",
+    # 0002 — the dismissal queue. Listed so a migration that forgets to create it is a
+    # red test, not a missing endpoint discovered in production.
+    "finding_dismissals",
 }
 
 

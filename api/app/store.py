@@ -14,7 +14,13 @@ from sqlalchemy import and_, func, or_, select, update
 
 from app.analyzers.base import RULE_VERSION
 from app.coverage import is_coverage_conclusive, normalize_stored_analytics
-from app.db.models import AppSettings, AuditLog, Scan, WorkerHeartbeat
+from app.db.models import (
+    AppSettings,
+    AuditLog,
+    FindingDismissal,
+    Scan,
+    WorkerHeartbeat,
+)
 from app.db.session import async_session
 
 # Settings validation contract, shared with settings_router.
@@ -532,3 +538,152 @@ async def update_settings(patch: dict) -> dict:
         await session.commit()
         await session.refresh(row)
         return _settings_to_dict(row)
+
+
+# --- finding dismissals (Wave 3C) -------------------------------------------------
+#
+# A dismissal is a user's claim; an adjudication is a verdict. Every write here is
+# audited, and `adjudicate_dismissal` refuses to move a row out of `pending` twice so
+# one verdict cannot be quietly rewritten into another.
+
+def _dismissal_to_dict(row) -> dict:
+    return {
+        "id": row.id,
+        "scan_id": row.scan_id,
+        "fingerprint": row.fingerprint,
+        "rule_id": row.rule_id,
+        "input_class": row.input_class,
+        "reason_code": row.reason_code,
+        "actor": row.actor,
+        "note": row.note,
+        "created_at": _iso_utc(row.created_at),
+        "adjudication_status": row.adjudication_status,
+        "adjudicator": row.adjudicator,
+        "adjudicated_at": _iso_utc(row.adjudicated_at),
+        "adjudication_note": row.adjudication_note,
+    }
+
+
+async def create_dismissal(
+    scan_id: int,
+    fingerprint: str,
+    reason_code: str,
+    *,
+    actor: str = "anonymous",
+    note: Optional[str] = None,
+    rule_id: Optional[str] = None,
+    input_class: Optional[str] = None,
+) -> dict:
+    """Record a dismissal. Idempotent per (scan, fingerprint, actor).
+
+    A retried POST must not create a second row and must not reset an adjudicated one.
+    """
+    async with async_session() as session:
+        existing = (
+            await session.execute(
+                select(FindingDismissal).where(
+                    and_(
+                        FindingDismissal.scan_id == scan_id,
+                        FindingDismissal.fingerprint == fingerprint,
+                        FindingDismissal.actor == actor,
+                    )
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            return _dismissal_to_dict(existing)
+        row = FindingDismissal(
+            scan_id=scan_id, fingerprint=fingerprint, reason_code=reason_code,
+            actor=actor, note=note, rule_id=rule_id, input_class=input_class,
+            adjudication_status="pending",
+        )
+        session.add(row)
+        await session.flush()
+        _audit(session, "finding.dismissed", {
+            "scan_id": scan_id, "fingerprint": fingerprint,
+            "reason_code": reason_code, "actor": actor, "rule_id": rule_id,
+        })
+        await session.commit()
+        await session.refresh(row)
+        return _dismissal_to_dict(row)
+
+
+async def get_dismissal(dismissal_id: int) -> Optional[dict]:
+    async with async_session() as session:
+        row = await session.get(FindingDismissal, dismissal_id)
+        return _dismissal_to_dict(row) if row is not None else None
+
+
+async def list_dismissals(
+    *, scan_id: Optional[int] = None, status: Optional[str] = None, limit: int = 200
+) -> list[dict]:
+    async with async_session() as session:
+        statement = select(FindingDismissal).order_by(FindingDismissal.id.desc())
+        if scan_id is not None:
+            statement = statement.where(FindingDismissal.scan_id == scan_id)
+        if status is not None:
+            statement = statement.where(FindingDismissal.adjudication_status == status)
+        rows = (await session.execute(statement.limit(limit))).scalars().all()
+        return [_dismissal_to_dict(row) for row in rows]
+
+
+async def adjudicate_dismissal(
+    dismissal_id: int, status: str, *, adjudicator: str, note: Optional[str] = None
+) -> Optional[dict]:
+    """Set the verdict on a pending dismissal. Returns None if it does not exist.
+
+    Raises ValueError when the row is not `pending` or the status is not a verdict:
+    the adapter layer turns that into a 409/422. Re-adjudication is refused because a
+    second verdict on the same evidence would let an audit trail say two things.
+    """
+    from app.dismissals import ADJUDICATION_VERDICTS
+
+    if status not in ADJUDICATION_VERDICTS:
+        raise ValueError(f"not an adjudication verdict: {status!r}")
+    async with async_session() as session:
+        row = await session.get(FindingDismissal, dismissal_id)
+        if row is None:
+            return None
+        if row.adjudication_status != "pending":
+            raise ValueError(
+                f"dismissal {dismissal_id} is already {row.adjudication_status}"
+            )
+        row.adjudication_status = status
+        row.adjudicator = adjudicator
+        row.adjudicated_at = datetime.utcnow()
+        row.adjudication_note = note
+        _audit(session, "finding_dismissal.adjudicated", {
+            "dismissal_id": dismissal_id, "status": status,
+            "adjudicator": adjudicator, "rule_id": row.rule_id,
+        })
+        await session.commit()
+        await session.refresh(row)
+        return _dismissal_to_dict(row)
+
+
+async def dismissal_facts() -> list[dict]:
+    """Every dismissal's calibration-relevant fields, for `dismissals.recalibrate`."""
+    async with async_session() as session:
+        rows = (await session.execute(select(FindingDismissal))).scalars().all()
+        return [
+            {
+                "status": row.adjudication_status,
+                "rule_id": row.rule_id or "",
+                "input_class": row.input_class or "",
+            }
+            for row in rows
+        ]
+
+
+async def record_breaker_events(events) -> None:
+    """Audit every stratum that lost its licence to block.
+
+    A gate that quietly stops blocking is a security-relevant change, so it cannot be
+    visible only in a metrics file nobody reads.
+    """
+    if not events:
+        return
+    async with async_session() as session:
+        for event in events:
+            _audit(session, "calibration.blocking_disabled", event.to_detail())
+        await session.commit()

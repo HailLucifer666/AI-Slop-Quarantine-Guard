@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     # client IP even in open mode (<=0 disables).
     api_key: str = ""
     rate_limit_per_minute: int = 60
+    # The adjudication credential (Wave 3C). A dismissal verdict moves a rule's measured
+    # precision, so it needs a credential the reporter cannot forge. Empty means the
+    # endpoint REFUSES (503) rather than opening — see api_security.require_adjudicator.
+    admin_api_key: str = ""
 
     # Scan budgets. There is deliberately no fixed file-count or total-byte cap:
     # SCAN_MEMORY_BUDGET_MB=0 derives the ceiling from available RAM (40%, floor

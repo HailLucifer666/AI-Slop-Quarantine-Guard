@@ -135,6 +135,36 @@ class Scan(Base):
     heartbeat_at = Column(DateTime, nullable=True)
 
 
+class FindingDismissal(Base):
+    """A user's claim that a stored finding is wrong, plus its adjudication.
+
+    Kept apart from calibration on purpose: ``dismissals.py`` applies ONLY the
+    ``confirmed_fp`` verdicts. A dismissal alone cannot lower a rule's measured
+    precision, or the fastest way to switch the gate off would be to dismiss its
+    output. ``rule_id``/``input_class`` are stored because a confirmed false positive
+    has to land on the stratum it actually came from — without them the row is
+    evidence with nowhere to go, and ``recalibrate`` reports it as unattributed.
+    """
+    __tablename__ = "finding_dismissals"
+
+    id = Column(Integer, primary_key=True)
+    scan_id = Column(Integer, nullable=False, index=True)
+    fingerprint = Column(String(64), nullable=False, index=True)
+    # Copied from the stored finding so the ledger can be moved without re-reading a
+    # JSON blob that may have been pruned by retention.
+    rule_id = Column(String(16), nullable=True)
+    input_class = Column(String(80), nullable=True)
+    reason_code = Column(String(32), nullable=False)
+    actor = Column(String(120), nullable=False, default="anonymous")
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    # pending | confirmed_fp | rejected. Only confirmed_fp moves calibration.
+    adjudication_status = Column(String(16), nullable=False, default="pending")
+    adjudicator = Column(String(120), nullable=True)
+    adjudicated_at = Column(DateTime, nullable=True)
+    adjudication_note = Column(Text, nullable=True)
+
+
 class WorkerHeartbeat(Base):
     """Global "is a worker alive at all" signal — a single row (id=1).
 

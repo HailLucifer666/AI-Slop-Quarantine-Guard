@@ -22,6 +22,7 @@ from app.redaction import configure_redacting_logging
 from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
 from app.audit_router import router as audit_router
+from app.dismissals_router import router as dismissals_router
 from app.settings_router import router as settings_router
 from app.security import verify_github_signature
 from app.store import reconcile_stale_scans
@@ -123,6 +124,7 @@ app.add_middleware(
 app.include_router(scans_router)
 app.include_router(crew_router)
 app.include_router(audit_router)
+app.include_router(dismissals_router)
 app.include_router(settings_router)
 app.include_router(health_router)
 
