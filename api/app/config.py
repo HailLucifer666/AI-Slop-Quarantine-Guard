@@ -99,6 +99,11 @@ class Settings(BaseSettings):
     # precision, so it needs a credential the reporter cannot forge. Empty means the
     # endpoint REFUSES (503) rather than opening — see api_security.require_adjudicator.
     admin_api_key: str = ""
+    # Multi-tenant mode. OFF by default: the current product is one install, and
+    # turning tenancy on changes what a scan request must present. When ON, every scan
+    # creation needs a live tenant API key and is counted against that tenant's daily
+    # quota — see api_security.tenant_context.
+    tenant_mode: bool = False
 
     # Scan budgets. There is deliberately no fixed file-count or total-byte cap:
     # SCAN_MEMORY_BUDGET_MB=0 derives the ceiling from available RAM (40%, floor

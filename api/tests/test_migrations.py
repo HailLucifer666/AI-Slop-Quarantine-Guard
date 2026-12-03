@@ -33,6 +33,11 @@ EXPECTED_TABLES = {
     # 0002 — the dismissal queue. Listed so a migration that forgets to create it is a
     # red test, not a missing endpoint discovered in production.
     "finding_dismissals",
+    # 0003 — the tenant boundary, normalized findings and the outbox.
+    "tenants",
+    "api_keys",
+    "scan_findings",
+    "scan_outbox",
 }
 
 

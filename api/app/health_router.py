@@ -133,3 +133,18 @@ async def health():
         # missing one costs in coverage. Probed live (cached) rather than assumed.
         "engines": engines,
     }
+
+
+@router.get("/posture")
+async def posture() -> dict:
+    """What the DATABASE enforces, asked of its catalog.
+
+    Returns `supported: false` on SQLite — the honest answer: there is no row-level
+    security there, and isolation is the database file. A hosted deployment on
+    PostgreSQL gets the per-table answer, including any table that was migrated without
+    RLS.
+    """
+    from app.db.session import engine
+    from app.posture import posture_summary
+
+    return await posture_summary(engine)

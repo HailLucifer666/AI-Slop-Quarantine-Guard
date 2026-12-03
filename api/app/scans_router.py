@@ -20,12 +20,13 @@ import os
 import re
 import tempfile
 import time
+from typing import Optional
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.api_security import rate_limit, require_api_key
+from app.api_security import rate_limit, require_api_key, tenant_context
 from app.config import settings
 from app.ingest import IngestError, upload_directory, validate_clone_url
 from app.queue import enqueue_scan
@@ -51,12 +52,12 @@ MULTIPART_ENVELOPE_SLACK_BYTES = 1024 * 1024  # 1 MiB
 
 
 @router.post("", status_code=202, dependencies=[Depends(require_api_key), Depends(rate_limit)])
-async def start_scan(request: Request):
+async def start_scan(request: Request, tenant=Depends(tenant_context)):
     """Create a scan and enqueue it. Branches on content-type: multipart = zip upload."""
     content_type = request.headers.get("content-type", "")
 
     if content_type.startswith("multipart/form-data"):
-        return await _start_zip_scan(request)
+        return await _start_zip_scan(request, tenant)
 
     try:
         body = await request.json()
@@ -67,13 +68,18 @@ async def start_scan(request: Request):
 
     source = body.get("source")
     if source == "url":
-        return await _start_url_scan(body)
+        return await _start_url_scan(body, tenant)
     if source == "local":
-        return await _start_local_scan(body)
+        return await _start_local_scan(body, tenant)
     raise HTTPException(
         status_code=400,
         detail="source must be 'url' or 'local' (zip is sent as a multipart upload)",
     )
+
+
+def _tenant_id(tenant) -> Optional[int]:
+    """The tenant id from the dependency, or None in single-install mode."""
+    return tenant["tenant_id"] if isinstance(tenant, dict) else None
 
 
 async def _enqueue_or_fail(scan_id: int, source: str, ref: str) -> None:
@@ -94,7 +100,7 @@ async def _enqueue_or_fail(scan_id: int, source: str, ref: str) -> None:
         ) from exc
 
 
-async def _start_url_scan(body: dict) -> dict:
+async def _start_url_scan(body: dict, tenant=None) -> dict:
     url = (body.get("url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="url is required for source=url")
@@ -102,18 +108,18 @@ async def _start_url_scan(body: dict) -> dict:
         validate_clone_url(url)  # https + allowed forge host (SSRF guard)
     except IngestError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    scan_id = await create_scan("url", url)
+    scan_id = await create_scan("url", url, _tenant_id(tenant))
     await _enqueue_or_fail(scan_id, "url", url)
     return {"scan_id": scan_id}
 
 
-async def _start_local_scan(body: dict) -> dict:
+async def _start_local_scan(body: dict, tenant=None) -> dict:
     if settings.environment != "development":
         raise HTTPException(status_code=403, detail="local-folder scans are only allowed in development")
     path = (body.get("path") or "").strip()
     if not path or not os.path.isdir(path):
         raise HTTPException(status_code=400, detail="path must be an existing directory")
-    scan_id = await create_scan("local", path)
+    scan_id = await create_scan("local", path, _tenant_id(tenant))
     await _enqueue_or_fail(scan_id, "local", path)
     return {"scan_id": scan_id}
 
@@ -142,7 +148,7 @@ def _capped_receive(receive, cap: int):
     return wrapped
 
 
-async def _start_zip_scan(request: Request) -> dict:
+async def _start_zip_scan(request: Request, tenant=None) -> dict:
     # Cheap rejection first: a declared length over the cap never needs a byte read.
     declared = request.headers.get("content-length")
     if declared is not None:
@@ -183,7 +189,7 @@ async def _start_zip_scan(request: Request) -> dict:
             raise HTTPException(status_code=400, detail="uploaded file is empty")
 
         filename = getattr(upload, "filename", None) or "upload.zip"
-        scan_id = await create_scan("zip", filename)
+        scan_id = await create_scan("zip", filename, _tenant_id(tenant))
         # Marks the row failed on a queue outage, so it can't linger as a phantom.
         await _enqueue_or_fail(scan_id, "zip", tmp_path)
     except Exception:

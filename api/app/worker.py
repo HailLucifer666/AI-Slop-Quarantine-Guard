@@ -10,6 +10,7 @@ Run with: python -m app.worker
 import asyncio
 import json
 import logging
+import signal
 import os
 import time
 from typing import Optional
@@ -638,6 +639,43 @@ def _decode_job(raw: object) -> Optional[dict]:
     return job if isinstance(job, dict) else None
 
 
+def install_shutdown_handlers(stop) -> None:
+    """Turn SIGTERM/SIGINT into "finish the current job, then stop".
+
+    The default disposition kills the process mid-write. A container sends SIGTERM and
+    waits, so abandoning a scan there means the leased row is recovered as failed later
+    and the work is simply lost. Setting an event lets the loop ack the job it is
+    holding before it exits.
+
+    Windows has no `loop.add_signal_handler`, hence the `signal.signal` fallback that
+    hops back to the loop thread. Both paths are exercised by the tests.
+    """
+    loop = asyncio.get_running_loop()
+
+    def _stop(signame: str) -> None:
+        if not stop.is_set():
+            logger.info("%s received — finishing the current job, then stopping", signame)
+            stop.set()
+
+    for name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, _stop, name)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                def _fallback(_signum, _frame, _name: str = name) -> None:
+                    loop.call_soon_threadsafe(_stop, _name)
+
+                signal.signal(sig, _fallback)
+            except (ValueError, OSError):
+                # A non-main thread cannot install signal handlers; the process still
+                # runs, it just cannot be asked to stop gracefully. Say nothing here —
+                # the caller logs its own startup state.
+                pass
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -665,10 +703,13 @@ async def run_worker() -> None:
             sanitize_url_origin(settings.redis_url),
         )
 
+    stop = asyncio.Event()
+    install_shutdown_handlers(stop)
+
     consecutive_failures = 0
     was_down = False
     last_liveness = 0.0
-    while True:
+    while not stop.is_set():
         try:
             # Prove the worker is alive even while idle, so /api/health can tell
             # "nothing to do" apart from "process is gone".
@@ -680,6 +721,10 @@ async def run_worker() -> None:
                 except Exception:  # noqa: BLE001 — liveness reporting must not stop work
                     logger.debug("worker liveness stamp dropped")
 
+            if stop.is_set():
+                # The signal arrived while the previous job was finishing; do not
+                # reserve a NEW job we would then abandon.
+                break
             key, processing_key, raw = await _poll_for_job()
         except RedisUnavailable:
             consecutive_failures += 1

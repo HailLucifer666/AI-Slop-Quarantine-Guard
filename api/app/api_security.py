@@ -16,6 +16,7 @@ import hmac
 import time
 
 from fastapi import Header, HTTPException, Request
+from typing import Optional
 
 from app.config import settings
 from app.queue import get_redis
@@ -109,3 +110,43 @@ async def require_adjudicator(
             status_code=403, detail="adjudication requires the admin credential"
         )
     return (x_actor.strip() or "admin")[:120]
+
+
+async def tenant_context(x_api_key: str = Header(default="")) -> Optional[dict]:
+    """Resolve the calling tenant and enforce its daily scan quota.
+
+    Returns None in single-install mode, which is what the scan endpoints pass through
+    as "no tenant". In tenant mode the key is mandatory: 401 for unknown/revoked,
+    429 for a quota that is already spent. Refusing BEFORE the scan is enqueued is the
+    point — a scan rejected after the fact would still have cloned a repository.
+    """
+    if not settings.tenant_mode:
+        return None
+    # `app.store.async_session` is the one place tests replace; importing it at CALL
+    # time (not module import) is what makes the dependency testable against a temp DB.
+    from app.store import async_session
+    from app.tenants import (
+        evaluate_quota,
+        resolve_api_key,
+        rolling_day,
+        used_scans_since,
+    )
+
+    async with async_session() as session:
+        tenant = await resolve_api_key(session, x_api_key)
+        if tenant is None:
+            raise HTTPException(
+                status_code=401,
+                detail="a valid tenant API key is required (X-API-Key)",
+            )
+        used = await used_scans_since(session, tenant["tenant_id"], rolling_day())
+        decision = evaluate_quota(used, tenant["quota"])
+        if not decision.allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"daily scan quota exhausted for this tenant "
+                    f"({decision.used}/{decision.limit})"
+                ),
+            )
+        return tenant

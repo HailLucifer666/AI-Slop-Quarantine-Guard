@@ -78,10 +78,15 @@ async def record_event(action: str, details: dict) -> None:
         await session.commit()
 
 
-async def create_scan(source: str, ref: str) -> int:
-    """Insert a queued scan row and return its id."""
+async def create_scan(source: str, ref: str, tenant_id: Optional[int] = None) -> int:
+    """Insert a queued scan row and return its id.
+
+    ``tenant_id`` stays None in open (single-install) mode on purpose: attributing an
+    anonymous scan to a real customer would be a lie the quota and RLS layers then act
+    on.
+    """
     async with async_session() as session:
-        scan = Scan(source=source, ref=ref, status="queued")
+        scan = Scan(source=source, ref=ref, status="queued", tenant_id=tenant_id)
         session.add(scan)
         await session.flush()  # assigns scan.id without closing the transaction
         _audit(session, "scan.created", {"scan_id": scan.id, "source": source, "ref": ref})
@@ -295,7 +300,52 @@ async def complete_scan(scan_id: int, result: dict) -> None:
                 "would_block": would_block,
                 "note": "shadow only — no block was applied",
             })
+        # Wave 4: normalize the findings into their own table in the SAME transaction,
+        # so a completed scan can be queried by rule without parsing a JSON blob, and
+        # so the two representations can never disagree about what the scan found.
+        await _persist_scan_findings(
+            session, scan_id, scan.tenant_id, result.get("findings", [])
+        )
         await session.commit()
+
+
+async def _persist_scan_findings(session, scan_id: int, tenant_id, findings) -> None:
+    """Upsert one row per finding. Idempotent on (scan_id, occurrence_id).
+
+    A re-run of ``complete_scan`` (a retried job) must not duplicate rows, so an
+    existing occurrence is skipped rather than inserted again.
+    """
+    from app.db.models import ScanFinding
+
+    if not isinstance(findings, list):
+        return
+    existing = set(
+        (
+            await session.execute(
+                select(ScanFinding.occurrence_id).where(ScanFinding.scan_id == scan_id)
+            )
+        ).scalars()
+    )
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        occurrence = str(finding.get("occurrence_id") or finding.get("fingerprint") or "")
+        if not occurrence or occurrence in existing:
+            continue
+        session.add(ScanFinding(
+            scan_id=scan_id,
+            tenant_id=tenant_id,
+            occurrence_id=occurrence[:32],
+            fingerprint=str(finding.get("fingerprint") or "")[:64],
+            rule_id=str(finding.get("rule_id") or "")[:16],
+            category=str(finding.get("category") or "")[:32],
+            input_class=str(finding.get("input_class") or "")[:80],
+            tier=str(finding.get("tier") or "HEURISTIC")[:24],
+            confidence=str(finding.get("confidence") or "MEDIUM")[:16],
+            file_path=str(finding.get("file_path") or "")[:1024],
+            line_start=int(finding.get("line_start") or 1),
+        ))
+        existing.add(occurrence)
 
 
 async def fail_scan(scan_id: int, reason: str) -> None:

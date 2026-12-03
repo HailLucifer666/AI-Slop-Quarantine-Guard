@@ -1,0 +1,199 @@
+"""Tenant identity, API keys and quotas (Wave 4).
+
+Three decisions this module exists to keep in one place:
+
+1. **Keys are hashed, never stored.** `hash_api_key` is a plain SHA-256 of the raw
+   token, so a database dump yields no working credential. SHA-256 is right here (unlike
+   for passwords) because the input is a 32-byte random token, not a human-chosen
+   secret: there is no dictionary to attack, and the hash is used as a lookup key.
+2. **Roles are a closed set.** `member`, `maintainer`, `security_admin`. An unknown
+   string is refused at creation time rather than becoming a privilege by typo.
+3. **Quota is counted before the work, on the tenant's own clock.** A scan that would
+   exceed the daily limit is refused with a named reason, not silently queued — the
+   difference between "we will get to it" and "you are over your plan".
+
+Redis keys are namespaced per tenant (`sqg:t<id>:...`) so two customers sharing one
+Redis cannot collide on rate-limit windows or cached registry lookups.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Optional
+
+from sqlalchemy import func, select
+
+TENANT_ROLES = frozenset({"member", "maintainer", "security_admin"})
+# Roles that may adjudicate a dismissal. `security_admin` is the one Wave 3C's
+# credential gate maps onto when real identity lands.
+ADJUDICATOR_ROLES = frozenset({"maintainer", "security_admin"})
+
+_KEY_BYTES = 32
+
+
+def hash_api_key(raw: str) -> str:
+    """SHA-256 hex of a raw token. The only form ever written to the database."""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> tuple[str, str]:
+    """(raw, hash). The raw value is returned ONCE, at creation, and never stored."""
+    raw = secrets.token_urlsafe(_KEY_BYTES)
+    return raw, hash_api_key(raw)
+
+
+def validate_role(role: str) -> str:
+    if role not in TENANT_ROLES:
+        raise ValueError(
+            f"unknown role {role!r}; accepted: {', '.join(sorted(TENANT_ROLES))}"
+        )
+    return role
+
+
+def redis_prefix(tenant_id: Optional[int]) -> str:
+    """Per-tenant Redis namespace. None (open mode) keeps the legacy `sqg:` prefix."""
+    return f"sqg:t{tenant_id}:" if tenant_id is not None else "sqg:"
+
+
+@dataclass(frozen=True)
+class QuotaDecision:
+    """Allowed or refused, with the number that decided it."""
+
+    allowed: bool
+    used: int
+    limit: int
+
+    def to_dict(self) -> dict:
+        return {"allowed": self.allowed, "used": self.used, "limit": self.limit}
+
+
+def evaluate_quota(used: int, limit: int) -> QuotaDecision:
+    """A limit <= 0 means unlimited, which is the explicit way to say "no plan cap"."""
+    if limit <= 0:
+        return QuotaDecision(allowed=True, used=used, limit=limit)
+    return QuotaDecision(allowed=used < limit, used=used, limit=limit)
+
+
+async def used_scans_since(session, tenant_id: int, since: datetime) -> int:
+    """How many scans this tenant created since `since` — the quota numerator."""
+    from app.db.models import Scan
+
+    statement = select(func.count(Scan.id)).where(
+        Scan.tenant_id == tenant_id, Scan.created_at >= since
+    )
+    return int((await session.execute(statement)).scalar() or 0)
+
+
+def rolling_day(now: Optional[datetime] = None) -> datetime:
+    """The quota window start: 24 hours back, not midnight.
+
+    A calendar-day reset creates a burst at 00:00 (a tenant can spend two days' quota
+    in two minutes), and it needs a timezone decision this product has never made.
+    """
+    return (now or datetime.utcnow()) - timedelta(hours=24)
+
+
+async def resolve_api_key(session, raw: str) -> Optional[dict]:
+    """The tenant/role a raw key names, or None for unknown or revoked.
+
+    Unknown and revoked are one answer on purpose: telling a caller "that key existed
+    but was revoked" is a small oracle. The audit log knows the difference.
+    """
+    from app.db.models import ApiKey, Tenant
+
+    if not raw:
+        return None
+    digest = hash_api_key(raw)
+    row = (
+        await session.execute(
+            select(ApiKey).where(
+                ApiKey.key_hash == digest, ApiKey.revoked_at.is_(None)
+            )
+        )
+    ).scalars().first()
+    if row is None:
+        return None
+    tenant = await session.get(Tenant, row.tenant_id)
+    if tenant is None or not tenant.active:
+        return None
+    return {
+        "tenant_id": tenant.id,
+        "tenant_slug": tenant.slug,
+        "role": row.role,
+        "api_key_id": row.id,
+        "quota": tenant.scan_quota_per_day,
+    }
+
+
+async def create_api_key(
+    session, tenant_id: int, *, label: str = "", role: str = "member"
+) -> tuple[str, dict]:
+    """Create a key and return (raw, row). Commits the caller's transaction."""
+    from app.db.models import ApiKey
+
+    validate_role(role)
+    raw, digest = generate_api_key()
+    row = ApiKey(tenant_id=tenant_id, key_hash=digest, label=label[:120], role=role)
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return raw, {
+        "id": row.id,
+        "tenant_id": row.tenant_id,
+        "label": row.label,
+        "role": row.role,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def revoke_api_key(session, key_id: int) -> bool:
+    """Revoke one key. Returns False when it does not exist (or is already revoked)."""
+    from app.db.models import ApiKey
+
+    row = await session.get(ApiKey, key_id)
+    if row is None or row.revoked_at is not None:
+        return False
+    row.revoked_at = datetime.utcnow()
+    await session.commit()
+    return True
+
+
+async def create_tenant(
+    session, slug: str, name: str, *, scan_quota_per_day: int = 100
+) -> dict:
+    """Create a tenant. Slugs are the stable human key, so they must be unique."""
+    from app.db.models import Tenant
+
+    if not slug or not slug.replace("-", "").isalnum():
+        raise ValueError("slug must be alphanumeric with dashes")
+    if scan_quota_per_day < 0:
+        raise ValueError("scan_quota_per_day must be >= 0 (0 means unlimited)")
+    existing = (
+        await session.execute(select(Tenant).where(Tenant.slug == slug))
+    ).scalars().first()
+    if existing is not None:
+        raise ValueError(f"tenant slug already exists: {slug}")
+    row = Tenant(slug=slug, name=name, scan_quota_per_day=scan_quota_per_day)
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return {
+        "id": row.id, "slug": row.slug, "name": row.name,
+        "scan_quota_per_day": row.scan_quota_per_day, "active": bool(row.active),
+    }
+
+
+async def list_tenants(session) -> list[dict]:
+    from app.db.models import Tenant
+
+    rows = (await session.execute(select(Tenant).order_by(Tenant.id))).scalars().all()
+    return [
+        {
+            "id": row.id, "slug": row.slug, "name": row.name,
+            "scan_quota_per_day": row.scan_quota_per_day, "active": bool(row.active),
+        }
+        for row in rows
+    ]

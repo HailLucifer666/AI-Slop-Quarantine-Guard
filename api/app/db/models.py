@@ -20,7 +20,7 @@ by Alembic — ``alembic.ini`` exists but has no ``versions/``. That is a delibe
 deviation for a single-node SQLite MVP and a debt to settle before Postgres.
 """
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, UniqueConstraint
 from sqlalchemy.orm import declarative_base
 from datetime import datetime
 
@@ -133,6 +133,10 @@ class Scan(Base):
     # worker leaves the scan "running" forever and the dashboard — which reads only
     # completed scans — keeps rendering the PREVIOUS scan as the current answer.
     heartbeat_at = Column(DateTime, nullable=True)
+    # Wave 4: which tenant owns this scan. NULL means "created before tenancy existed
+    # or created by an open-mode deployment" — deliberately NOT defaulted to a tenant
+    # id, because a default would attribute an anonymous scan to a real customer.
+    tenant_id = Column(Integer, nullable=True, index=True)
 
 
 class FindingDismissal(Base):
@@ -194,3 +198,89 @@ class AppSettings(Base):
     blocked_rules = Column(Text, nullable=False, default="[]")  # json list of SQG ids
     retention_days = Column(Integer, nullable=False, default=90)
     updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Tenant(Base):
+    """One customer boundary (Wave 4).
+
+    Tenancy exists to make "this row belongs to that customer" a property the
+    DATABASE enforces, not one every query has to remember. `slug` is the stable
+    human key used in URLs and metrics; `scan_quota_per_day` is the plan limit the
+    API enforces before enqueueing.
+    """
+    __tablename__ = "tenants"
+
+    id = Column(Integer, primary_key=True)
+    slug = Column(String(64), unique=True, nullable=False)
+    name = Column(String(200), nullable=False)
+    scan_quota_per_day = Column(Integer, nullable=False, default=100)
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ApiKey(Base):
+    """A hashed credential bound to a tenant and a role.
+
+    Only the SHA-256 is stored: a leaked database must not hand an attacker working
+    keys, and a support engineer reading a row must not be able to authenticate as the
+    customer. Roles are a closed set (see app.tenants) so an unknown string cannot
+    become a privilege by accident.
+    """
+    __tablename__ = "api_keys"
+
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    key_hash = Column(String(64), unique=True, nullable=False)
+    label = Column(String(120), nullable=False, default="")
+    role = Column(String(32), nullable=False, default="member")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+class ScanFinding(Base):
+    """A finding normalized off the scan's JSON blob (Wave 4).
+
+    `scans.findings_json` remains the transport the dashboard reads; this table is what
+    a query can join, count and index. `tenant_id` is denormalized on purpose: a
+    row-level-security policy on this table must not need a subquery into `scans` on
+    every read.
+    """
+    __tablename__ = "scan_findings"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "occurrence_id", name="uq_scan_findings_occurrence"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    scan_id = Column(Integer, nullable=False, index=True)
+    tenant_id = Column(Integer, nullable=True, index=True)
+    occurrence_id = Column(String(32), nullable=False)
+    fingerprint = Column(String(64), nullable=False, index=True)
+    rule_id = Column(String(16), nullable=False, index=True)
+    category = Column(String(32), nullable=False)
+    input_class = Column(String(80), nullable=False, default="")
+    tier = Column(String(24), nullable=False, default="HEURISTIC")
+    confidence = Column(String(16), nullable=False)
+    file_path = Column(String(1024), nullable=False)
+    line_start = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ScanOutbox(Base):
+    """Transactional outbox for side effects that must not be lost (Wave 4).
+
+    A webhook, a notification, a metrics push: each is staged in the SAME transaction
+    as the scan row it belongs to, then dispatched by a separate reader. Staging and
+    dispatching are separate so a process that dies after the commit does not take the
+    side effect with it — the row is still there to retry.
+    """
+    __tablename__ = "scan_outbox"
+
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, nullable=True, index=True)
+    topic = Column(String(64), nullable=False, index=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    next_attempt_at = Column(DateTime, nullable=True)
+    dispatched_at = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)

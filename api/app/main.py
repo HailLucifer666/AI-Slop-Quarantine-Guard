@@ -23,6 +23,7 @@ from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
 from app.audit_router import router as audit_router
 from app.dismissals_router import router as dismissals_router
+from app.tenants_router import router as tenants_router
 from app.settings_router import router as settings_router
 from app.security import verify_github_signature
 from app.store import reconcile_stale_scans
@@ -121,10 +122,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from app.observability import init_tracing  # noqa: E402 — startup wiring, one call
+
+if init_tracing():
+    import logging as _logging
+    _logging.getLogger("main").info("OpenTelemetry tracing enabled")
+else:
+    import logging as _logging
+    _logging.getLogger("main").info(
+        "OpenTelemetry SDK not installed; tracing is off (this is stated, not hidden)"
+    )
+
 app.include_router(scans_router)
 app.include_router(crew_router)
 app.include_router(audit_router)
 app.include_router(dismissals_router)
+app.include_router(tenants_router)
 app.include_router(settings_router)
 app.include_router(health_router)
 
