@@ -39,10 +39,19 @@ async def test_wal_and_busy_timeout_are_applied(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_a_non_sqlite_engine_is_left_alone():
     # The helper must be a no-op for Postgres rather than emitting SQLite SQL at it.
+    # The fake engine FAILS if its sync_engine is touched, which is the explicit
+    # assertion: the guard must return before a listener is attached. Without this the
+    # test only proved "it did not raise" (SQG013 flagged it, 2026-12-03).
     class _FakeDialect:
         name = "postgresql"
 
     class _FakeEngine:
         dialect = _FakeDialect()
 
-    configure_sqlite(_FakeEngine())  # type: ignore[arg-type] — duck-typed on purpose
+        @property
+        def sync_engine(self):
+            raise AssertionError(
+                "a non-sqlite engine must not have a pragma listener attached"
+            )
+
+    assert configure_sqlite(_FakeEngine()) is None  # type: ignore[arg-type]

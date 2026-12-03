@@ -168,8 +168,11 @@ async def test_scan_job_unexpected_error_recorded(scan_store, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_scan_job_missing_id_is_noop(scan_store):
-    # No scan_id → log and return, don't raise.
+    # No scan_id → log and return, don't raise. Assert the "no-op" part explicitly:
+    # no scan row was created and nothing was mutated (SQG013 flagged the bare call,
+    # 2026-12-03 — the test could not fail).
     await worker.handle_scan_job({"source": "local", "ref": "/x"})
+    assert await store.list_scans() == []
 
 
 def test_ingest_codebase_local_gated_in_production(monkeypatch):
