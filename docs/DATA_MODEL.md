@@ -4,20 +4,25 @@
 >
 > What actually ships today (`api/app/db/models.py`):
 >
-> - **SQLite**, not Postgres. `DATABASE_URL` defaults to a file under `api/`.
-> - **No Alembic.** `api/alembic.ini` is an unconfigured placeholder with no `versions/`
->   directory. Additive columns are applied at startup from an explicit append-only list
->   (`db/session.py::_ADDED_COLUMNS`), which is idempotent but is not a migration tool.
+> - **SQLite by default**, not Postgres. `DATABASE_URL` defaults to a file under `api/`.
+> - **Alembic is adopted** (2026-12-03). `api/alembic/versions/` holds `0001` (baseline),
+>   `0002` (finding dismissals) and `0003` (tenants, api_keys, scan_findings,
+>   scan_outbox, `scans.tenant_id`, and PostgreSQL-only Force-RLS policies). Additive
+>   columns still apply at startup from an explicit append-only list
+>   (`db/session.py::_ADDED_COLUMNS`) for pre-Alembic dev databases; new schema goes in a
+>   numbered revision.
 > - **The `findings` and `analyses` tables below exist but are unused — 0 rows.** Whole-repo
 >   scan results live as JSON text on the `scans` row (`findings_json`, `analytics_json`,
->   `coverage_json`, `groups_json`). Nothing writes per-finding rows.
+>   `coverage_json`, `groups_json`). Completed scans ALSO normalize each finding into
+>   `scan_findings` (migration 0003) — the JSON stays the transport the dashboard reads,
+>   the table is what a query can join and count.
 > - The real `scans` table also carries columns this document doesn't mention:
->   `heartbeat_at` (worker liveness lease), `coverage_json`, `groups_json`, and the
->   provenance set `resolved_sha` / `content_hash` / `file_count` / `ingested_at` /
->   `engine_versions_json`.
+>   `heartbeat_at` (worker liveness lease), `coverage_json`, `groups_json`,
+>   `tenant_id`, and the provenance set `resolved_sha` / `content_hash` / `file_count` /
+>   `ingested_at` / `engine_versions_json`.
 >
-> Normalizing findings into real rows, and adopting Alembic, are both still open. Until then
-> treat `api/app/db/models.py` as the source of truth and this file as the destination.
+> Row-level security is PostgreSQL-only and fail-closed; `app.posture` reads the catalog
+> and reports `supported: false` on SQLite rather than implying protection.
 
 All tables use PostgreSQL 14+, managed via Supabase. Migrations via Alembic.
 

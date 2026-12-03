@@ -28,7 +28,7 @@
 ![AI Slop Quarantine Guard — the Command Wall dashboard](docs/dashboard.png)
 
 A real-time mission-control view of every scan: live **findings-by-check** ranking
-(SQG001–SQG007, SQG009), a streaming event feed, recent scans with clean/flagged counts, a
+(SQG001–SQG007, SQG009–SQG014), a streaming event feed, recent scans with clean/flagged counts, a
 **cleared-vs-caught** tally that separates *block-eligible* findings from *advisory* ones, a
 findings trend, and engine health (queue depth, average scan time). The Guard's honesty model,
 visible at a glance.
@@ -63,6 +63,11 @@ either miss the AI-specific failures or cry wolf so often you stop listening.
 | **SQG006** | Dangerous code (AST SAST) | Tree-sitter AST call-site detector for Python & JS/TS: unqualified `eval`/`exec`, dynamic `os.system`/`subprocess(shell=True)`/`child_process.execSync` (CJS & ESM `node:child_process`), unsafe `pickle`/`yaml.load`, weak hashes, DOM-XSS (`innerHTML`/`dangerouslySetInnerHTML`) — immune to interface signatures, method definitions, static-literal commands, and strings/comments |
 | **SQG007** | Typosquatting | Length-scaled edit distance against popular package names + registry-age legitimacy gate — **always advisory, never blocks** |
 | **SQG009** | Avoidable complexity | Python `ast` structural rewrites (e.g. loop → `any()`/comprehension, `if/else` → ternary/`dict.get()`) with verbatim, semantic-preserving patches — **always advisory** |
+| **SQG010** | Unresolved CI / container refs | GitHub Actions `owner/repo@ref` answered **404** and Docker Hub manifest tags answered **404** — PROVEN with the API URL as the witness; `${{ }}`, rate limits, outages and non-Docker-Hub registries are refused as coverage gaps, never as findings. Hygiene heuristics (missing `permissions:`, mutable ref on `pull_request_target`, `persist-credentials`) are advisory |
+| **SQG011** | Hallucinated SDK symbols | An exact lockfile pin → the wheel PyPI publishes → SHA-256 verified → a symbol table read with `ast.parse`, nothing executed. `from anthropic import FakeClient` and `Client(max_output_tokens=…)` are PROVEN **only** when four invariants hold (exact pin, unambiguous binding, closed surface, symbol absent); everything else is a named coverage gap. Gate G3 measured on 10 real repos — `docs/GATE_G3_SQG011.md` |
+| **SQG012** | Broken local imports | Builds the repository's own module→symbol table; a `from pkg import name` nothing declares is reported when both sides are visible. Heuristic: Python namespaces can be extended at runtime |
+| **SQG013** | Vacuous tests | Python test functions with no assertion and an external call, only constant-true assertions, or an empty body. Delegation to a helper in the same file, `pytest.skip`, and assertion-vocabulary calls are refused — **always advisory** |
+| **SQG014** | Silently discarded errors | An `except` handler whose entire body is `pass`/`...`: HIGH for a bare `except:`, MEDIUM for a named one. Handlers that log, re-raise, return a fallback or `continue`, and `contextlib.suppress`, are untouched — **always advisory** |
 
 > _SQG008 (AI reasoning scratchpads) is reserved in the catalog and not yet implemented._
 
