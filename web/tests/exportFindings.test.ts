@@ -1,7 +1,21 @@
+/**
+ * The AI export's guards, each with the branch that implements it.
+ *
+ * The /kee preflight P2 matrix (run 2026-12-03) mutated all 30 branches in
+ * lib/exportFindings.ts one at a time. 29 are killed by a test below; the
+ * `codePointAt(0) ?? 0` default is killed by `tsc --noEmit` (removing it gives
+ * TS18048 'code' is possibly 'undefined') because codePointAt cannot be undefined
+ * for a character produced by `for...of` — it is a type-level default, not a
+ * runtime branch. Two assertions were added by that run: the empty-scan HEADER
+ * (the scope list has its own copy of the counts, so a looser assertion passed
+ * even with the header broken) and the tilde fence selection.
+ */
+
 import { describe, expect, it } from "vitest"
 
 import {
   buildFixPrompt,
+  exportGroups,
   safeFence,
   stripUnsafeCharacters,
 } from "@/lib/exportFindings"
@@ -172,7 +186,83 @@ describe("exportFindings — scope and tiers", () => {
     )
     const text = buildFixPrompt(mkScan({ findings }))
     expect(text).toContain("## 3. Low-priority counts")
-    expect(text).toContain("SQG003")
+    expect(text).toContain("SQG003 Placeholder code: 3")
+  })
+
+  it("treats a stored row with no tier as heuristic, never proven", () => {
+    const legacy = { ...mkFinding(), tier: undefined }
+    const text = buildFixPrompt(mkScan({ findings: [legacy] }))
+    expect(text).not.toContain("[PROVEN]")
+    expect(text).toContain("## 2. Heuristic and external findings — 1")
+  })
+
+  it("discloses suppressed directories and skipped files", () => {
+    const scan = mkScan({
+      files_skipped: 3,
+      analytics: {
+        files_read: 90,
+        files_total: 100,
+        files_scanned: 90,
+        unexamined_files: 0,
+        unexamined_by_reason: {},
+        files_suppressed: 7,
+      } as unknown as ScanDetail["analytics"],
+    })
+    const text = buildFixPrompt(scan)
+    expect(text).toContain("Directories excluded by the repository's own ignore rules: 7")
+    expect(text).toContain("Files skipped during ingest: 3")
+  })
+
+  it("groups two heuristic findings that share a message", () => {
+    const a = mkFinding({ tier: "HEURISTIC", confidence: "HIGH", message: "same", file_path: "a.ts" })
+    const b = mkFinding({ tier: "HEURISTIC", confidence: "HIGH", message: "same", file_path: "b.ts" })
+    const text = buildFixPrompt(mkScan({ findings: [a, b] }))
+    expect(text).toContain("2 occurrences in 2 file(s)")
+  })
+
+  it("states None for empty sections and omits the low-priority heading", () => {
+    const text = buildFixPrompt(mkScan())
+    expect(text).toContain("None. Nothing below this heading is a machine-checkable claim")
+    expect(text).toContain("## 2. Heuristic and external findings — 0\n\nNone.")
+    expect(text).not.toContain("## 3. Low-priority counts")
+    expect(text).not.toContain("Directories excluded")
+    expect(text).not.toContain("Files skipped")
+    // The denominator falls back to files read when the API omits files_total.
+    // Assert the HEADER specifically: the scope list has its own copy of these numbers,
+    // so a looser assertion would pass even if the header fell back to 0.
+    expect(text).toContain(
+      "0 findings · 0 proven · 0 heuristic/advisory · 0 low-priority · 100 of 100 files examined",
+    )
+  })
+
+  it("renders a null database value as empty, not the word null", () => {
+    const nullish = { ...mkFinding({ tier: "PROVEN" }), message: null as unknown as string }
+    const text = buildFixPrompt(mkScan({ findings: [nullish] }))
+    expect(text).not.toContain("Problem: null")
+  })
+
+  it("exposes the backend groups and defaults to none", () => {
+    const group = {
+      key: "k",
+      rule_id: "SQG001",
+      title: "t",
+      confidence: "CERTAIN",
+      count: 1,
+      file_count: 1,
+      grouped: false,
+      occurrences_shown: 1,
+      occurrences: [],
+    }
+    const scan = mkScan({
+      groups: {
+        groups_total: 1,
+        findings_total: 1,
+        collapsed_groups: 0,
+        groups: [group],
+      } as unknown as ScanDetail["groups"],
+    })
+    expect(exportGroups(scan)).toEqual([group])
+    expect(exportGroups(mkScan())).toEqual([])
   })
 })
 
@@ -197,5 +287,11 @@ describe("exportFindings — prompt-injection defenses", () => {
     const text = buildFixPrompt(mkScan({ findings: [sneaky] }))
     expect(text).not.toContain("\u202E")
     expect(text).not.toContain("\u0000")
+  })
+
+  it("chooses a tilde fence when the content is backtick-heavy", () => {
+    // Nine backticks would need a ten-character fence, past the preference cap; the
+    // tilde run inside the content decides the alternative length.
+    expect(safeFence("`".repeat(9) + "~~~~")).toBe("~~~~~")
   })
 })
