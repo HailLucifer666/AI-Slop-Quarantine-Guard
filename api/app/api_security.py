@@ -112,6 +112,44 @@ async def require_adjudicator(
     return (x_actor.strip() or "admin")[:120]
 
 
+async def _tenant_from_key(raw: str) -> dict:
+    """Resolve a raw tenant key to its tenant, or 401. Commits no quota check.
+
+    `app.store.async_session` is the one place tests replace; importing it at CALL time
+    (not module import) is what makes the dependency testable against a temp DB.
+    """
+    from app.store import async_session
+    from app.tenants import resolve_api_key
+
+    async with async_session() as session:
+        tenant = await resolve_api_key(session, raw)
+    if tenant is None:
+        raise HTTPException(
+            status_code=401,
+            detail="a valid tenant API key is required (X-API-Key)",
+        )
+    return tenant
+
+
+async def require_tenant(x_api_key: str = Header(default="")) -> Optional[dict]:
+    """The calling tenant, for READS. Authentication only — no quota.
+
+    Reads and writes share a credential but not a budget. Gating a read on the scan
+    quota means a tenant who has spent today's scans cannot look at the scans they
+    already have, which is the opposite of what a quota is for: the quota bounds WORK,
+    not visibility. (Found while wiring the read endpoints to tenant auth, 2026-12-04 —
+    they had been pointed at `require_scan_auth`, which enforces both.)
+    """
+    if not settings.tenant_mode:
+        # Single-install mode keeps the old gate EXACTLY: the configured API key still
+        # protects reads. Returning None here without this call would have re-opened the
+        # dashboard the moment tenancy was off (caught by
+        # tests/test_scans_api.py::test_reads_require_api_key_when_configured).
+        await require_api_key(x_api_key)
+        return None
+    return await _tenant_from_key(x_api_key)
+
+
 async def tenant_context(x_api_key: str = Header(default="")) -> Optional[dict]:
     """Resolve the calling tenant and enforce its daily scan quota.
 
@@ -127,34 +165,23 @@ async def tenant_context(x_api_key: str = Header(default="")) -> Optional[dict]:
     """
     if not settings.tenant_mode:
         return None
-    # `app.store.async_session` is the one place tests replace; importing it at CALL
-    # time (not module import) is what makes the dependency testable against a temp DB.
+    tenant = await _tenant_from_key(x_api_key)
+
     from app.store import async_session
-    from app.tenants import (
-        evaluate_quota,
-        resolve_api_key,
-        rolling_day,
-        used_scans_since,
-    )
+    from app.tenants import evaluate_quota, rolling_day, used_scans_since
 
     async with async_session() as session:
-        tenant = await resolve_api_key(session, x_api_key)
-        if tenant is None:
-            raise HTTPException(
-                status_code=401,
-                detail="a valid tenant API key is required (X-API-Key)",
-            )
         used = await used_scans_since(session, tenant["tenant_id"], rolling_day())
-        decision = evaluate_quota(used, tenant["quota"])
-        if not decision.allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    f"daily scan quota exhausted for this tenant "
-                    f"({decision.used}/{decision.limit})"
-                ),
-            )
-        return tenant
+    decision = evaluate_quota(used, tenant["quota"])
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"daily scan quota exhausted for this tenant "
+                f"({decision.used}/{decision.limit})"
+            ),
+        )
+    return tenant
 
 
 async def require_scan_auth(x_api_key: str = Header(default="")) -> Optional[dict]:

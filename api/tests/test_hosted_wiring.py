@@ -31,6 +31,14 @@ Sabotage probes (all four run 2026-12-04, restored, suite green after):
       -> test_completing_a_scan_stages_its_outbox_row RED, while
       test_a_failed_scan_stages_nothing stayed green (it asserts an absence either
       way — a reminder that an absence-assertion alone proves nothing).
+  (e) make the read dependency delegate to `tenant_context` (reads carry the scan quota)
+      -> test_a_spent_quota_does_not_block_reads RED, while
+      test_the_read_endpoints_take_the_tenant_dependency stayed GREEN — the wiring test
+      checks WHICH dependency is used, not what it does, so both are needed.
+  (f) drop the `require_api_key` fallback from the read dependency in single-install
+      mode -> tests/test_scans_api.py::test_reads_require_api_key_when_configured RED.
+      That one was found by an EXISTING test, before this file was written: the change
+      re-opened reads the moment tenancy was off.
 """
 
 import pytest
@@ -455,6 +463,7 @@ def test_the_read_endpoints_take_the_tenant_dependency():
     import inspect
 
     from app import scans_router
+    from app.api_security import require_tenant
 
     for endpoint in (
         scans_router.get_scans,
@@ -462,7 +471,42 @@ def test_the_read_endpoints_take_the_tenant_dependency():
         scans_router.get_scan_detail,
         scans_router.stream_scan_events,
     ):
-        parameter_names = inspect.signature(endpoint).parameters
-        assert "tenant" in parameter_names, (
+        parameters = inspect.signature(endpoint).parameters
+        assert "tenant" in parameters, (
             f"{endpoint.__name__} does not take the tenant dependency"
         )
+        dependency = parameters["tenant"].default.dependency
+        assert dependency is require_tenant, (
+            f"{endpoint.__name__} uses {getattr(dependency, '__name__', dependency)} — "
+            "reads must not be gated by the SCAN quota"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_spent_quota_does_not_block_reads(db, monkeypatch):
+    """The quota bounds WORK, not visibility.
+
+    Pointing the read endpoints at `require_scan_auth` (which enforces the quota) meant a
+    tenant who had spent today's scans got 429 on its own scan list — locked out of the
+    data it already owned. This pins the split: same key, two different gates.
+    """
+    from fastapi import HTTPException
+
+    from app.api_security import require_tenant, tenant_context
+    from app.tenants import create_api_key
+
+    monkeypatch.setattr(settings, "tenant_mode", True)
+    factory, _engine = db
+    async with factory() as session:
+        tenant = await create_tenant(session, "quota", "Quota", scan_quota_per_day=1)
+        raw, _row = await create_api_key(session, tenant["id"])
+    # Spend the single allowed scan.
+    await store.create_scan("local", "/spent", tenant_id=tenant["id"])
+
+    resolved = await require_tenant(raw)
+    assert resolved is not None and resolved["tenant_slug"] == "quota"
+
+    with pytest.raises(HTTPException) as refusal:
+        await tenant_context(raw)
+    assert refusal.value.status_code == 429, "a spent quota must still refuse NEW scans"
+

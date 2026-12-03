@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.api_security import rate_limit, require_scan_auth
+from app.api_security import rate_limit, require_scan_auth, require_tenant
 from app.config import settings
 from app.ingest import IngestError, upload_directory, validate_clone_url
 from app.queue import enqueue_scan
@@ -203,14 +203,15 @@ async def _start_zip_scan(request: Request, tenant=None) -> dict:
 async def get_scans(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    tenant=Depends(require_scan_auth),
+    tenant=Depends(require_tenant),
 ):
     """Recent scans (summary) for the dashboard list, paginated.
 
-    Reads authenticate exactly like writes: `require_scan_auth` returns the tenant in
-    tenant mode and None in single-install mode. The list, the total and the
-    has_more flag are all scoped together — a scoped list beside an unscoped total
-    would disclose another tenant's volume and report a page that never arrives.
+    Reads authenticate exactly like writes but do NOT share the scan quota: a tenant who
+    has spent today's scans must still be able to look at the ones it already has. The
+    list, the total and the has_more flag are scoped together — a scoped list beside an
+    unscoped total would disclose another tenant's volume and report a page that never
+    arrives.
     """
     tenant_id = _tenant_id(tenant)
     scans = await list_scans(limit=limit, offset=offset, tenant_id=tenant_id)
@@ -222,7 +223,7 @@ _RANGE_RE = re.compile(r"^(\d+)d$")
 
 
 @router.get("/summary", dependencies=[Depends(rate_limit)])
-async def get_scans_summary(range: str = Query("30d"), tenant=Depends(require_scan_auth)):
+async def get_scans_summary(range: str = Query("30d"), tenant=Depends(require_tenant)):
     """Cross-scan rollup (clean-pass-rate, totals, by-rule, top-files) for the
     dashboard overview. ``range`` is a window like '7d'/'30d'/'90d'."""
     match = _RANGE_RE.match(range)
@@ -233,7 +234,7 @@ async def get_scans_summary(range: str = Query("30d"), tenant=Depends(require_sc
 
 
 @router.get("/{scan_id}", dependencies=[Depends(rate_limit)])
-async def get_scan_detail(scan_id: int, tenant=Depends(require_scan_auth)):
+async def get_scan_detail(scan_id: int, tenant=Depends(require_tenant)):
     """Full scan detail incl. findings + analytics."""
     scan = await get_scan(scan_id, tenant_id=_tenant_id(tenant))
     if scan is None:
@@ -273,7 +274,7 @@ async def _scan_event_stream(scan_id: int, tenant_id: Optional[int] = None):
 
 
 @router.get("/{scan_id}/events", dependencies=[Depends(rate_limit)])
-async def stream_scan_events(scan_id: int, tenant=Depends(require_scan_auth)):
+async def stream_scan_events(scan_id: int, tenant=Depends(require_tenant)):
     """Live progress via Server-Sent Events while a scan runs — a smoother
     alternative to the dashboard's 2s poll. One-way (SSE, not a WebSocket) is
     enough since only the server ever has new information here."""

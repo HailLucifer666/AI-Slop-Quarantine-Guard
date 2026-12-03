@@ -47,6 +47,28 @@ sqg-hook = "app.hook_entry:main"
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `tests/fixtures` is the PROOF CORPUS — data the scanner reads, not tests. Two fixtures
+# are deliberately named `test_*.py` because the rules under test must recognise them as
+# test paths; collected as tests, one imports an SDK that is not installed and aborts the
+# entire run at collection time (measured 2026-12-04: exit 2, "1 error during collection",
+# while the targeted test files were green — the false-green shape again, this time
+# against our own suite). The defaults are repeated here because setting this option
+# replaces them.
+norecursedirs = [
+  "fixtures",
+  "*.egg",
+  ".*",
+  "_darcs",
+  "build",
+  "CVS",
+  "dist",
+  "node_modules",
+  "venv",
+  "{arch}",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py39"

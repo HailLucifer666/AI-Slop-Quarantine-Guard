@@ -4,7 +4,14 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
+      # The frontier branch is STACKED on this one (`frontier → fix/local-p1-security →
+      # main`). Without this line the stacked PR gets NO checks at all: `pull_request`
+      # filters on the BASE branch, and a branch nobody lists is a PR that CI ignores
+      # silently — the "gate CI never invokes has never run" failure.
+      - fix/local-p1-security
 
 permissions:
   contents: read
