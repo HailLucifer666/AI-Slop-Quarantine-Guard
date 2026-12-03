@@ -25,6 +25,9 @@ from app.analyzers.licenses import check_licenses
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
 from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
+from app.analyzers.local_imports import check_local_imports
+from app.analyzers.test_quality import check_test_quality
+from app.analyzers.error_paths import check_error_paths
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
 from app.registries import check_action_ref, verify_oci_tag
 from app.sdk_index import fetch_sdk_surface
@@ -279,6 +282,9 @@ async def _run_pr_analysis(
         ("SQG009", lambda ctx: check_simplify(diff_text, ctx)),
         ("SQG010", lambda ctx: check_supply_chain(diff_text, ctx)),
         ("SQG011", lambda ctx: check_sdk_hallucinations(diff_text, ctx)),
+        ("SQG012", lambda ctx: check_local_imports(diff_text, ctx)),
+        ("SQG013", lambda ctx: check_test_quality(diff_text, ctx)),
+        ("SQG014", lambda ctx: check_error_paths(diff_text, ctx)),
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.

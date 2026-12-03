@@ -304,6 +304,23 @@ CAPABILITIES: Dict[str, RuleCapability] = {
         # would say there was nothing here to check.
         languages=frozenset({"Python"}),
     ),
+    "SQG012": RuleCapability(
+        "SQG012", "Broken local imports",
+        # Python only: the module table is built from Python files. A repo with no
+        # Python has no local imports to resolve.
+        languages=frozenset({"Python"}),
+    ),
+    "SQG013": RuleCapability(
+        "SQG013", "Vacuous tests",
+        # Reads test files ONLY. A repo with no test file has nothing for this check,
+        # and `not_applicable` is the honest row — not a clean pass over code it never
+        # opened.
+        paths=frozenset({"test_", "tests/", "_test."}),
+    ),
+    "SQG014": RuleCapability(
+        "SQG014", "Silently discarded errors",
+        languages=frozenset({"Python"}),
+    ),
 }
 
 # The server-owned set of rules every new scan must account for. A missing row is not

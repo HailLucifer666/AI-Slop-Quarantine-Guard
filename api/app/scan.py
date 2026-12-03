@@ -39,6 +39,9 @@ from app.analyzers.placeholders import check_placeholders
 from app.analyzers.sast import check_sast
 from app.analyzers.secrets import check_secrets
 from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
+from app.analyzers.local_imports import check_local_imports
+from app.analyzers.test_quality import check_test_quality
+from app.analyzers.error_paths import check_error_paths
 from app.analyzers.simplify import check_simplify
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.vulns import check_vulnerabilities
@@ -93,16 +96,19 @@ ANALYZER_BUDGET = 90.0
 # Analyzers that are declared `async def` but contain ZERO await expressions: they are
 # pure CPU work over the file map. A coroutine with no await runs start-to-finish in a
 # single step, so asyncio.wait_for never reaches a suspension point at which to fire —
-# the budget above was decorative for these three, and the heartbeat task on the same
-# loop was starved for the whole run (which is what would let store's 300s lease lapse
-# and get a healthy scan reconciled to "failed").
+# the budget above was decorative for these, and the heartbeat task on the same loop was
+# starved for the whole run (which is what would let store's 300s lease lapse and get a
+# healthy scan reconciled to "failed"). Adding an await to any of them means removing it
+# from this set in the same change.
 #
 # Note what protects this path now: the offload wrapper below, plus the adaptive rule
 # budget (90s + 20ms per ingested file, overridable). The old fixed 50 MB ingest
 # ceiling that used to bound these analyzers is gone — a large repository now reaches
 # them with far more work, so do not delete this wrapper on the grounds that "it never
 # times out anyway".
-SYNC_RULES = frozenset({"SQG002", "SQG003", "SQG006"})
+SYNC_RULES = frozenset(
+    {"SQG002", "SQG003", "SQG006", "SQG012", "SQG013", "SQG014"}
+)
 
 
 async def _run_analyzer(rule_id: str, run: Callable, budget: float) -> List[Finding]:
@@ -482,6 +488,9 @@ async def run_scan(
         ("simplify", "SQG009", lambda ctx: check_simplify(diff, ctx)),
         ("supply_chain", "SQG010", lambda ctx: check_supply_chain(diff, ctx)),
         ("sdk_hallucinations", "SQG011", lambda ctx: check_sdk_hallucinations(diff, ctx)),
+        ("local_imports", "SQG012", lambda ctx: check_local_imports(diff, ctx)),
+        ("test_quality", "SQG013", lambda ctx: check_test_quality(diff, ctx)),
+        ("error_paths", "SQG014", lambda ctx: check_error_paths(diff, ctx)),
     ]
     disabled = settings.disabled_analyzer_ids
     total = len(analyzers)

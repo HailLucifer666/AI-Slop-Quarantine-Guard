@@ -244,7 +244,7 @@ async def test_run_scan_emits_honest_phase_progress():
     assert sorted(c["phase"] for c in calls[:-1]) == sorted(
         ["dependencies", "placeholders", "secrets", "vulnerabilities",
          "sast", "licenses", "typosquat", "simplify", "supply_chain",
-         "sdk_hallucinations"]
+         "sdk_hallucinations", "local_imports", "test_quality", "error_paths"]
     )
     assert all(c["files_total"] == 1 for c in calls)
     # findings_so_far is monotonic non-decreasing

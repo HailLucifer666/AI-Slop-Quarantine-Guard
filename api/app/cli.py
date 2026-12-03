@@ -46,6 +46,9 @@ from app.analyzers.base import (
 )
 from app.analyzers.supply_chain import check_supply_chain
 from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
+from app.analyzers.local_imports import check_local_imports
+from app.analyzers.test_quality import check_test_quality
+from app.analyzers.error_paths import check_error_paths
 from app.analyzers.dependencies import check_dependencies
 from app.analyzers.licenses import check_licenses
 from app.analyzers.placeholders import check_placeholders
@@ -130,6 +133,9 @@ _PR_RUNNERS = [
     ("SQG009", lambda ctx, diff: check_simplify(diff, ctx)),
     ("SQG010", lambda ctx, diff: check_supply_chain(diff, ctx)),
     ("SQG011", lambda ctx, diff: check_sdk_hallucinations(diff, ctx)),
+    ("SQG012", lambda ctx, diff: check_local_imports(diff, ctx)),
+    ("SQG013", lambda ctx, diff: check_test_quality(diff, ctx)),
+    ("SQG014", lambda ctx, diff: check_error_paths(diff, ctx)),
 ]
 
 # Set by _analyze_pr for the SQG004/SQG005 boundaries, so the thunks above stay
