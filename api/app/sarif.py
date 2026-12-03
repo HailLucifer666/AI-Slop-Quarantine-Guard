@@ -392,10 +392,8 @@ def import_sarif(document: Any, *, default_tool: str = "external") -> List[Findi
                     if isinstance(region, Mapping):
                         if isinstance(region.get("startLine"), int) and region["startLine"] > 0:
                             line_start = region["startLine"]
-                        if isinstance(region.get("endLine"), int) and region["endLine"] >= line_start:
-                            line_end = region["endLine"]
-                        else:
-                            line_end = line_start
+                        end = region.get("endLine")
+                        line_end = end if isinstance(end, int) and end >= line_start else line_start
                         snip = region.get("snippet")
                         if isinstance(snip, Mapping) and isinstance(snip.get("text"), str):
                             snippet = snip["text"]
