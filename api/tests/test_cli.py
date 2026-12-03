@@ -373,6 +373,22 @@ def test_the_batch_git_reader_resolves_content_and_missing_paths(repo):
     assert (contents["README.md"] or "").startswith("# demo")
 
 
+def test_pr_reads_a_path_with_a_space_through_the_batch_reader(repo, monkeypatch, capsys):
+    """`cat-file` output is parsed positionally; a spaced path must not shift it."""
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "src").mkdir()
+    (repo / "src" / "my file.py").write_text("def f():\n    # TODO: spaced\n    pass\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "space")
+
+    monkeypatch.chdir(repo)
+    code = cli.main(["pr", "--base", base, "--offline", "--format", "json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert any(f["file_path"] == "src/my file.py" and f["rule_id"] == "SQG003"
+               for f in payload["findings"]), payload["findings"]
+    assert code == cli.EXIT_POLICY
+
+
 def test_pr_supplies_the_four_arg_fetch_file_to_the_network_rules(repo, monkeypatch, capsys):
     """SQG004/SQG005 assert on repo/head/token and fetch through a four-arg callable.
 
