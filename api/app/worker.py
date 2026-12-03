@@ -488,7 +488,7 @@ async def _heartbeat_loop(scan_id: int) -> None:
 
 
 async def handle_scan_job(job: dict) -> None:
-    """Run a whole-repo scan end-to-end: ingest → 6 analyzers → persist analytics.
+    """Run a whole-repo scan end-to-end: ingest → analyzers → persist analytics.
 
     Any failure is recorded on the row with a reason — a scan never silently dies
     (the product's "never lie / fail-safe" promise applies to our own pipeline too).

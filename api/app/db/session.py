@@ -85,6 +85,13 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 # table, so each is applied idempotently on startup: ADD COLUMN works on both SQLite
 # and Postgres, and re-adding raises, which we swallow. Append-only — never reorder or
 # remove an entry, since an older database may still need every earlier one.
+#
+# THIS LIST IS A COMPATIBILITY PATH, NOT THE SCHEMA MANAGER. It exists for databases
+# created before Alembic was adopted (a dev SQLite file never runs a migration), and
+# every column here also appears in a numbered revision — currently
+# `alembic/versions/0004_legacy_columns.py`. New schema goes in a numbered revision;
+# nothing new is added here. Removing this list would break every pre-Alembic database
+# with "no such column" on its next query, which is why it stays.
 _ADDED_COLUMNS = (
     ("scans", "progress", "TEXT"),
     ("scans", "heartbeat_at", "TIMESTAMP"),

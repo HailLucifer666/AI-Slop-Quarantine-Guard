@@ -85,7 +85,7 @@ flowchart LR
     In --> Ingest["Safe Ingest<br/>.gitignore · 8MB lockfiles<br/>zip-bomb & symlink guards"]
     Ingest --> Parse["Parse Once<br/>added_by_file + Tree-sitter AST cache"]
 
-    subgraph Guard["The Guard (8 Concurrent Deterministic Analyzers)"]
+    subgraph Guard["The Guard (13 Concurrent Deterministic Analyzers)"]
       G1["SQG001 · Registry 404"]
       G2["SQG002 · Secrets + Entropy"]
       G3["SQG003 · AST Stubs"]
@@ -94,6 +94,11 @@ flowchart LR
       G6["SQG006 · Tree-sitter SAST"]
       G7["SQG007 · Typosquats + Age"]
       G9["SQG009 · Python AST Simplifier"]
+      G10["SQG010 · CI refs + image tags"]
+      G11["SQG011 · Hallucinated SDK symbols"]
+      G12["SQG012 · Broken local imports"]
+      G13["SQG013 · Vacuous tests"]
+      G14["SQG014 · Silently discarded errors"]
     end
 
     Parse --> Guard

@@ -1,30 +1,38 @@
-# DATA_MODEL — PostgreSQL Schema (TARGET, not current)
+# DATA_MODEL — the schema that ships
 
-> **Status: this document describes the intended schema, not the one running.**
->
-> What actually ships today (`api/app/db/models.py`):
+> **What runs today (`api/app/db/models.py` + `api/alembic/versions/`).**
 >
 > - **SQLite by default**, not Postgres. `DATABASE_URL` defaults to a file under `api/`.
-> - **Alembic is adopted** (2026-12-03). `api/alembic/versions/` holds `0001` (baseline),
->   `0002` (finding dismissals) and `0003` (tenants, api_keys, scan_findings,
->   scan_outbox, `scans.tenant_id`, and PostgreSQL-only Force-RLS policies). Additive
->   columns still apply at startup from an explicit append-only list
->   (`db/session.py::_ADDED_COLUMNS`) for pre-Alembic dev databases; new schema goes in a
->   numbered revision.
+>   PostgreSQL is supported and is the only dialect where row-level security exists.
+> - **Alembic is the schema manager** (adopted 2026-12-03). `api/alembic/versions/` holds
+>   `0001` (baseline), `0002` (`finding_dismissals`), `0003` (`tenants`, `api_keys`,
+>   `scan_findings`, `scan_outbox`, `scans.tenant_id`, and PostgreSQL-only Force-RLS
+>   policies) and `0004` (the ten legacy `scans` columns, inspector-guarded).
+> - **`db/session.py::_ADDED_COLUMNS` is a compatibility path, not the schema manager.**
+>   It adds those same ten columns at startup for databases created before Alembic (a
+>   dev SQLite file never runs a migration). Every column in it now also appears in
+>   revision `0004`; new schema goes in a numbered revision and nothing new is added to
+>   the list.
 > - **The `findings` and `analyses` tables below exist but are unused — 0 rows.** Whole-repo
 >   scan results live as JSON text on the `scans` row (`findings_json`, `analytics_json`,
 >   `coverage_json`, `groups_json`). Completed scans ALSO normalize each finding into
->   `scan_findings` (migration 0003) — the JSON stays the transport the dashboard reads,
->   the table is what a query can join and count.
-> - The real `scans` table also carries columns this document doesn't mention:
->   `heartbeat_at` (worker liveness lease), `coverage_json`, `groups_json`,
+>   `scan_findings` — the JSON stays the transport the dashboard reads, the table is what
+>   a query can join and count.
+> - The real `scans` table also carries columns this document's older table sections do
+>   not mention: `heartbeat_at` (worker liveness lease), `progress` (live phase),
 >   `tenant_id`, and the provenance set `resolved_sha` / `content_hash` / `file_count` /
->   `ingested_at` / `engine_versions_json`.
+>   `ingested_at` / `engine_versions_json` / `suppressed_json`.
 >
 > Row-level security is PostgreSQL-only and fail-closed; `app.posture` reads the catalog
-> and reports `supported: false` on SQLite rather than implying protection.
+> and reports `supported: false` on SQLite rather than implying protection. The
+> application must set the tenant per transaction (`app.tenants.set_session_tenant`),
+> which every tenant-scoped read does.
 
-All tables use PostgreSQL 14+, managed via Supabase. Migrations via Alembic.
+> **The sections below are the ORIGINAL design draft** (PostgreSQL 14+, Supabase, the
+> `installations`/`analyses`/`findings` shape). They are kept because they document the
+> intent behind tables that still exist, and are marked where the shipped schema
+> disagrees with them. The tenancy, outbox and dismissal tables — the ones that actually
+> changed since — are documented at the end.
 
 ---
 
@@ -329,14 +337,73 @@ When returning a finding to the dashboard or API, include:
 
 ## Migrations (Alembic)
 
-Version every schema change in `api/app/db/migrations/`. Example:
+The migration tree is `api/alembic/versions/` (configured in `api/alembic.ini`;
+`api/alembic/env.py` takes its URL from `app.config.settings.database_url`, so the app
+and the migration can never disagree about which database is live).
 
-```
-migrations/
-  versions/
-    001_initial.py
-    002_add_metadata_jsonb.py
-    003_add_trust_status.py
-```
+| Revision | Adds |
+|---|---|
+| `0001_baseline_schema` | The schema as it existed when Alembic was adopted. |
+| `0002_finding_dismissals` | `finding_dismissals`: a claim, a pending adjudication, and `rule_id`/`input_class` copied at dismissal time. |
+| `0003_tenant_schema` | `tenants`, `api_keys`, `scan_findings`, `scan_outbox`, `scans.tenant_id`, and PostgreSQL-only Force-RLS policies on the data tables. |
+| `0004_legacy_columns` | The ten `scans` columns the startup list used to add (`progress`, `heartbeat_at`, the JSON blobs, the provenance set). Inspector-guarded, so it is a no-op on a fresh database. |
 
-Run `alembic upgrade head` on deploy. Test `alembic downgrade -1` for rollback path.
+Run `alembic upgrade head` on deploy. `alembic downgrade base` is exercised by
+`tests/test_migrations.py` on every suite run, because a revision with no working reverse
+is a trap for the next operator. `0004`'s downgrade is schema-only: on a deployment that
+still runs `init_db`, the startup list re-adds those columns on the next process start.
+
+---
+
+# Tables added since the design draft
+
+## `tenants` (migration 0003)
+
+The customer record and its plan limit. `api_keys` and `tenants` are the CONTROL plane
+and are deliberately NOT under row-level security: authenticating a request means reading
+`api_keys` before any tenant context exists, so a tenant policy there would make login
+impossible.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | INTEGER PK | |
+| `slug` | VARCHAR(64) UNIQUE | The stable human key; alphanumeric with dashes. |
+| `name` | VARCHAR(200) | |
+| `scan_quota_per_day` | INTEGER | `0` means unlimited. A rolling 24h window, not midnight. |
+| `active` | BOOLEAN | A deactivated tenant resolves to no key, not a 403. |
+| `created_at` | TIMESTAMP | |
+
+## `api_keys` (migration 0003)
+
+**Hashes only.** `key_hash` is a SHA-256 of the raw token — SHA-256 is correct here
+because the input is a 32-byte random value, not a human-chosen secret: there is no
+dictionary to attack and the hash is a lookup key. The raw value is returned once, at
+creation, and never stored. `revoked_at` non-null means the key resolves to nothing.
+
+## `scan_findings` (migration 0003)
+
+Findings normalized off `scans.findings_json` so they can be indexed, joined and counted.
+`tenant_id` is denormalized so an RLS policy needs no subquery.
+`UNIQUE (scan_id, occurrence_id)` makes the upsert idempotent, so re-persisting a scan
+cannot double-count. The JSON stays the transport the dashboard reads; this table is what
+a SQL query reads.
+
+## `scan_outbox` (migration 0003, consumed since 2026-12-04)
+
+A side effect staged in the SAME transaction as the row it belongs to, dispatched later.
+
+| Column | Notes |
+|---|---|
+| `topic` | `scan.completed` today; a handler is registered per topic with `@outbox.handles`. |
+| `payload` | JSON text. |
+| `claimed_until` | Lease. Claiming is an atomic `UPDATE … RETURNING`, not `FOR UPDATE SKIP LOCKED` (whose lock ends with the selecting transaction). |
+| `attempts`, `next_attempt_at` | Exponential backoff, 1 min doubling to a 6h cap. |
+| `dispatched_at` | Set on success. Delivery is at-least-once, so a receiver must dedupe on `outbox_id`. |
+| `last_error` | **The outcome of the last attempt**, not only errors: a dispatched row may carry `skipped: no destination`, and an empty value beside a `dispatched_at` means delivered without comment. |
+
+## `finding_dismissals` (migration 0002)
+
+A user saying "that finding is wrong" is evidence worth recording and worth nothing else
+on its own. `adjudication_status` starts at `pending`; only an adjudicator's
+`confirmed_fp`/`rejected` moves it, and recalibration applies ONLY `confirmed_fp`.
+Otherwise dismissing everything would be the fastest way to switch the gate off.

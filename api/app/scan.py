@@ -1,6 +1,6 @@
 """Whole-repo scan orchestrator.
 
-Runs the same 7 analyzers the PR gate uses, but over an entire codebase instead of a PR
+Runs the same analyzer set the PR gate uses, but over an entire codebase instead of a PR
 diff. The trick: a synthetic all-added diff (every line counts as added) plus locally-injected
 file readers, so the analyzers run unchanged. Returns findings, per-rule coverage, and
 aggregated analytics for the dashboard.
@@ -386,7 +386,7 @@ async def run_scan(
     truncated: bool = False,
     budget_bytes: int = 0,
 ) -> dict:
-    """Run all 7 analyzers over a whole codebase and aggregate the results.
+    """Run every registered analyzer over a whole codebase and aggregate the results.
 
     Args:
         files: {repo-relative path: full content} map (from app.ingest).

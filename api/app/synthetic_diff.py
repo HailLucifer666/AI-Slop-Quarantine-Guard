@@ -1,6 +1,6 @@
 """Synthetic unified diff for whole-repo scans.
 
-The 6 analyzers consume `parse_diff()` output — a stream of *added* `(path, line, content)`.
+The analyzers consume `parse_diff()` output — a stream of *added* `(path, line, content)`.
 For a whole-repo scan we want every line of every file treated as added, so the same
 analyzers run unchanged over a full codebase. This emits a unified diff where each file is
 presented as entirely new (`--- /dev/null` → `+++ b/<path>`, all lines `+`-prefixed),

@@ -90,9 +90,10 @@ class Installation(Base):
 class Scan(Base):
     """Whole-repo scan record (Stage 2).
 
-    A scan runs the same 6 analyzers as the PR gate over an entire codebase
+    A scan runs the same analyzer set as the PR gate over an entire codebase
     (from a URL clone, an uploaded zip, or a local dir). Analytics and findings
-    are stored as JSON on the row for the MVP; they get normalized in Phase 5.
+    are stored as JSON on the row for the MVP, and findings are ALSO normalized
+    into `scan_findings` on completion (migration 0003).
     """
     __tablename__ = "scans"
 
