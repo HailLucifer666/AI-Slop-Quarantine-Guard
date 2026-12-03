@@ -362,6 +362,36 @@ def test_pr_with_no_changes_is_unverified_not_clean(repo, monkeypatch, capsys):
     assert "UNVERIFIED" in capsys.readouterr().out
 
 
+def test_the_batch_git_reader_resolves_content_and_missing_paths(repo):
+    info = cli._git_batch_check(repo, "HEAD", ["app.py", "README.md", "absent.py"])
+    assert info["app.py"] is not None and info["app.py"][0] == "blob"
+    assert info["README.md"] is not None and info["README.md"][0] == "blob"
+    assert info["absent.py"] is None
+
+    contents = cli._git_batch_contents(repo, "HEAD", ["app.py", "README.md"])
+    assert "def value" in (contents["app.py"] or "")
+    assert (contents["README.md"] or "").startswith("# demo")
+
+
+def test_pr_supplies_the_four_arg_fetch_file_to_the_network_rules(repo, monkeypatch, capsys):
+    """SQG004/SQG005 assert on repo/head/token and fetch through a four-arg callable.
+
+    The first self-scan reported both as ERRORED because the CLI context had none of
+    those keys and no explicit fetcher, so they fell back to the live GitHub client.
+    """
+    base = _git(repo, "rev-parse", "HEAD")
+    _write(repo, {"requirements.txt": "requests==2.19.0\n"})
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "pin")
+
+    monkeypatch.chdir(repo)
+    cli.main(["pr", "--base", base, "--offline", "--format", "json"])
+    payload = json.loads(capsys.readouterr().out)
+    statuses = {row["rule_id"]: row["status"] for row in payload["coverage"]["rules"]}
+    assert statuses["SQG004"] != "errored", statuses
+    assert statuses["SQG005"] != "errored", statuses
+
+
 def test_pr_staged_analyzes_the_index_diff(repo, monkeypatch, capsys):
     """A pre-commit hook must analyze what the commit WILL contain.
 

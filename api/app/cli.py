@@ -126,18 +126,27 @@ _PR_RUNNERS = [
 # Set by _analyze_pr for the SQG004/SQG005 boundaries, so the thunks above stay
 # one-line while the boundary still honours --offline. Module state is safe here: the
 # CLI is a single-shot process.
-_BOUNDARY: Dict[str, Callable[..., Any]] = {
+_NET_BOUNDARY: Dict[str, Callable[..., Any]] = {
     "query_batch": cached_osv_batch,
     "fetch_license": cached_license,
 }
+_FETCH_BOUNDARY: Dict[str, Optional[Callable[..., Any]]] = {"fetch_file": None}
 
 
 async def _vulns(diff: str, ctx: dict) -> List[Finding]:
-    return await check_vulnerabilities(diff, ctx, query_batch=_BOUNDARY["query_batch"])
+    return await check_vulnerabilities(
+        diff, ctx,
+        fetch_file=_FETCH_BOUNDARY["fetch_file"],
+        query_batch=_NET_BOUNDARY["query_batch"],
+    )
 
 
 async def _licenses(diff: str, ctx: dict) -> List[Finding]:
-    return await check_licenses(diff, ctx, fetch_license=_BOUNDARY["fetch_license"])
+    return await check_licenses(
+        diff, ctx,
+        fetch_file=_FETCH_BOUNDARY["fetch_file"],
+        fetch_license=_NET_BOUNDARY["fetch_license"],
+    )
 
 
 class _Operational(Exception):
@@ -410,9 +419,114 @@ def _git_blob(cwd: Path, ref: str, path: str) -> Optional[str]:
     return proc.stdout.decode("utf-8", errors="replace")
 
 
-def _git_fetcher(cwd: Path, ref: str):
+def _git_batch_check(
+    cwd: Path, ref: str, paths: Sequence[str]
+) -> Dict[str, Optional[Tuple[str, int]]]:
+    """One git process for every candidate: path -> (type, size) or None.
+
+    A PR touches a handful of files but has a manifest on every ancestor of each, and
+    most of those paths do not exist. Resolving them one ``git show`` at a time cost
+    ~50 ms per subprocess on Windows — 200 candidates made a 60-file PR take 14 s.
+    ``cat-file --batch-check`` answers all of them in one process, so a missing path
+    costs a line rather than a process spawn.
+    """
+    safe = [p for p in paths if "\n" not in p]
+    if not safe:
+        return {}
+    payload = "".join(f"{ref}:{p}\n" for p in safe).encode("utf-8")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch-check"], cwd=str(cwd), input=payload,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+        raise _Operational(
+            f"git cat-file failed in {cwd}: {detail[-1] if detail else 'no output'}"
+        )
+    lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
+    if len(lines) != len(safe):
+        raise _Operational(
+            f"git cat-file returned {len(lines)} rows for {len(safe)} paths"
+        )
+    out: Dict[str, Optional[Tuple[str, int]]] = {}
+    for path, line in zip(safe, lines):
+        if line.endswith(" missing"):
+            out[path] = None
+            continue
+        parts = line.rsplit(" ", 2)
+        if len(parts) != 3:
+            out[path] = None
+            continue
+        _, obj_type, size = parts
+        try:
+            out[path] = (obj_type, int(size))
+        except ValueError:
+            out[path] = None
+    return out
+
+
+def _git_batch_contents(
+    cwd: Path, ref: str, paths: Sequence[str]
+) -> Dict[str, Optional[str]]:
+    """One git process for the selected blobs; None for binary or unreadable."""
+    safe = [p for p in paths if "\n" not in p]
+    if not safe:
+        return {}
+    payload = "".join(f"{ref}:{p}\n" for p in safe).encode("utf-8")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=str(cwd), input=payload, capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise _Operational(f"git cat-file --batch failed in {cwd}")
+    data = proc.stdout
+    out: Dict[str, Optional[str]] = {}
+    offset = 0
+    for path in safe:
+        newline = data.find(b"\n", offset)
+        if newline < 0:
+            raise _Operational("git cat-file --batch produced a truncated response")
+        header = data[offset:newline]
+        offset = newline + 1
+        if header.endswith(b" missing"):
+            out[path] = None
+            continue
+        parts = header.split(b" ")
+        if len(parts) != 3:
+            out[path] = None
+            continue
+        size = int(parts[2])
+        body = data[offset:offset + size]
+        offset += size
+        if data[offset:offset + 1] == b"\n":
+            offset += 1
+        out[path] = None if b"\x00" in body else body.decode("utf-8", errors="replace")
+    return out
+
+
+def _git_fetcher(cwd: Path, ref: str, cache: Optional[Dict[str, Optional[str]]] = None):
+    memo = cache if cache is not None else {}
+
     async def _fetch(path: str) -> Optional[str]:
-        return _git_blob(cwd, ref, path.replace("\\", "/"))
+        key = path.replace("\\", "/")
+        if key not in memo:
+            memo[key] = _git_blob(cwd, ref, key)
+        return memo[key]
+
+    return _fetch
+
+
+def _git_fetch_four(cwd: Path, ref: str, cache: Optional[Dict[str, Optional[str]]] = None):
+    """The four-argument contract SQG004/SQG005 expect; the repo/ref/token are ignored.
+
+    A local repo has one ref and no token, so those arguments cannot change the answer.
+    The alternative — leaving ``fetch_file`` unset — makes the analyzers fall back to
+    the LIVE GitHub API and then assert on the missing repo/head/token, which is how
+    the first self-scan reported SQG004/SQG005 as ERRORED.
+    """
+    one = _git_fetcher(cwd, ref, cache)
+
+    async def _fetch(_repo, path, _ref, _token):
+        return await one(path)
 
     return _fetch
 
@@ -458,46 +572,61 @@ async def _analyze_pr(
                 seen.add(candidate)
                 candidates.append(candidate)
 
-    files: Dict[str, str] = {}
+    info = _git_batch_check(root, ref, candidates)
+    selected: List[str] = []
     unread: List[str] = []
     total_bytes = 0
     for path in candidates:
-        if len(files) >= PR_FETCH_MAX_FILES:
-            if path in seen and path in changed:
+        entry = info.get(path)
+        if entry is None or entry[0] != "blob":
+            if path in changed:
                 unread.append(path)
             continue
-        content = _git_blob(root, ref, path)
+        size = entry[1]
+        if (
+            len(selected) >= PR_FETCH_MAX_FILES
+            or size > MAX_FILE_BYTES
+            or total_bytes + size > PR_FETCH_MAX_BYTES
+        ):
+            if path in changed:
+                unread.append(path)
+            continue
+        selected.append(path)
+        total_bytes += size
+
+    contents = _git_batch_contents(root, ref, selected)
+    files: Dict[str, str] = {}
+    for path in selected:
+        content = contents.get(path)
         if content is None:
             if path in changed:
                 unread.append(path)
             continue
-        size = len(content.encode("utf-8", errors="replace"))
-        if size > MAX_FILE_BYTES or total_bytes + size > PR_FETCH_MAX_BYTES:
-            if path in changed:
-                unread.append(path)
-            continue
         files[path] = content
-        total_bytes += size
 
     overrides = await _offline_overrides() if offline else None
     if overrides is not None:
-        _BOUNDARY["query_batch"] = overrides["query_batch"]
-        _BOUNDARY["fetch_license"] = overrides["fetch_license"]
+        _NET_BOUNDARY["query_batch"] = overrides["query_batch"]
+        _NET_BOUNDARY["fetch_license"] = overrides["fetch_license"]
         check_exists = overrides["check_exists"]
         created_fn = overrides["created_fn"]
     else:
-        _BOUNDARY["query_batch"] = cached_osv_batch
-        _BOUNDARY["fetch_license"] = cached_license
+        _NET_BOUNDARY["query_batch"] = cached_osv_batch
+        _NET_BOUNDARY["fetch_license"] = cached_license
         check_exists = cached_existence
         created_fn = cached_registry_created
+    _FETCH_BOUNDARY["fetch_file"] = _git_fetch_four(root, ref, dict(contents))
 
     repo_context = {
+        "repo": str(root),
+        "head_sha": ref,
+        "token": "",
         "files": files,
         "ast_cache": BoundedAstCache(
             settings.scan_ast_cache_entries, settings.scan_ast_cache_bytes
         ),
         "workspace_names": collect_workspace_names(files),
-        "fetch_file": _git_fetcher(root, ref),
+        "fetch_file": _git_fetcher(root, ref, dict(contents)),
         "added_by_file": _added_lines_by_file(added),
         "check_exists": check_exists,
         "created_fn": created_fn,
