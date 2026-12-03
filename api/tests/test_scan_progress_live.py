@@ -29,6 +29,7 @@ import pytest
 
 import app.scan as scanmod
 from app.analyzers.base import Confidence, Evidence, Finding
+from app.coverage import CAPABILITIES
 
 
 def _finding(rule_id: str, n: int) -> Finding:
@@ -71,8 +72,8 @@ async def test_progress_carries_findings_from_finished_analyzers_first(monkeypat
         {"package.json": '{"dependencies": {}}', "a.py": "x = 1\n"}, on_progress=cb
     )
 
-    # 8 analyzers + 1 reporting callback.
-    assert len(calls) == 9
+    # One callback per analyzer + the final reporting one.
+    assert len(calls) == len(CAPABILITIES) + 1
     # The three findings must be counted by a callback that fires DURING the scan,
     # not only in the final 'reporting' one. Which callback is not pinned: several
     # rules legitimately skip without running (NOT_APPLICABLE / disabled) and so
@@ -99,9 +100,10 @@ async def test_progress_completed_counter_rises_monotonically(monkeypatch):
     await scanmod.run_scan({"a.py": "x = 1\n"}, on_progress=cb)
 
     per_analyzer = calls[:-1]
-    assert [c["completed"] for c in per_analyzer] == list(range(1, 9))
-    assert all(c["total"] == 8 for c in calls)
+    total = len(CAPABILITIES)
+    assert [c["completed"] for c in per_analyzer] == list(range(1, total + 1))
+    assert all(c["total"] == total for c in calls)
     # `index` is the completed count in the new contract, so a UI that divides
-    # index/total shows 1/8 .. 8/8 instead of 8/8 from the first tick.
-    assert [c["index"] for c in per_analyzer] == list(range(1, 9))
-    assert calls[-1]["index"] == 8
+    # index/total shows 1/N .. N/N instead of N/N from the first tick.
+    assert [c["index"] for c in per_analyzer] == list(range(1, total + 1))
+    assert calls[-1]["index"] == total
