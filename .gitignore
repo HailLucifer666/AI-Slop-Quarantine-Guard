@@ -8,6 +8,10 @@
 *.sqlite
 *.sqlite3
 *.db.bak*
+# SQLite WAL sidecars: every test run / running stack leaves these next to the DB,
+# and `*.db` does not match them.
+*.db-wal
+*.db-shm
 *.bak
 
 __pycache__/
