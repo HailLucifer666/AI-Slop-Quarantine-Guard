@@ -197,6 +197,21 @@ def test_the_exported_document_declares_the_sarif_version_and_schema():
     assert sarif["$schema"] == SARIF_SCHEMA_URI
 
 
+def test_a_result_with_an_imported_finding_still_validates():
+    """The lane round-trips: what we import, we can export, and it stays valid."""
+    imported = finalize(import_sarif(_sarif_doc(_sarif_result())))
+    result = _result(_finding())
+    result["external_findings"] = [finding_to_dict(f) for f in imported]
+    sarif = build_sarif(result)
+    Draft7Validator(_schema()).validate(sarif)
+
+    run = sarif["runs"][0]
+    rule_ids = [rule["id"] for rule in run["tool"]["driver"]["rules"]]
+    assert any("aws-access-token" in rule_id for rule_id in rule_ids)
+    levels = {row["properties"]["sqgTier"]: row["level"] for row in run["results"]}
+    assert levels["EXTERNAL_ADVISORY"] == "note"
+
+
 # --- import ------------------------------------------------------------------------
 
 def test_import_maps_an_external_result_to_external_advisory():
