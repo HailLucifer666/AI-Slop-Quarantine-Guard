@@ -152,3 +152,35 @@ async def test_the_engine_probe_runs_off_the_event_loop(monkeypatch):
     await health_router.health()
 
     assert seen["thread"] != loop_thread
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"C:\Users\acarg\AppData\Local\Programs\semgrep\semgrep.exe",
+        "/usr/local/bin/semgrep",
+        r"C:\an\odd/mixed\shape/tool.exe",
+        "/opt/scanners/",
+        "semgrep",
+    ],
+)
+def test_a_binary_path_is_reduced_to_a_bare_name(path):
+    """The published name must contain no separator, whichever OS shaped the path.
+
+    `os.path.basename` splits on the HOST separator only, so on Linux a Windows path
+    came back whole and /api/health published the account and the install directory
+    (`C:` plus backslash-joined segments).
+
+    Probed 2026-12-04 against `os.path.basename`: this parametrization fails on EVERY
+    platform, via the trailing-separator case (`basename("/opt/scanners/")` is `""`). The
+    Windows-path case additionally fails on Linux only, because `ntpath` accepts both
+    separators — that half was found by the CI run, not by this file on Windows. Both
+    shapes are here so the helper's contract is stated rather than implied.
+    """
+    name = engines.binary_name(path)
+    assert name, f"{path!r} produced no name"
+    assert "\\" not in name and "/" not in name, f"{path!r} leaked a path: {name!r}"
+
+
+def test_an_empty_binary_path_is_none():
+    assert engines.binary_name(None) is None
+    assert engines.binary_name("") is None
