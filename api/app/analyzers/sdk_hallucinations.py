@@ -61,6 +61,13 @@ _IMPORT_FAILURES = frozenset(
     {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
 )
 
+# Exception names that make a CALL tolerant. Flask's tests carry
+# ``try: runner = CliRunner(mix_stderr=False) except (DeprecationWarning,
+# TypeError): runner = CliRunner()`` — a deliberate probe for an option that a newer
+# click removed. The call is *expected* to raise, so a keyword claim about it is
+# unsound (Gate G3, 2026-12-03, three false accusations against flask).
+_TOLERANT_EXCEPTIONS = frozenset({"TypeError", "AttributeError", "Exception", "BaseException"})
+
 # Source roots stripped before deciding whether an import names the repository's own
 # code. Over-detecting a local root only silences a check, never invents one.
 _SOURCE_ROOTS = frozenset({"src", "lib", "python", "packages", "apps", "modules"})
@@ -89,11 +96,18 @@ class ImportBinding:
 
 @dataclass(frozen=True)
 class TypeBinding:
-    """What a local name is, when the code says so unambiguously."""
+    """What a local name is, when the code says so unambiguously.
+
+    The distinction between ``class`` and ``instance`` is load-bearing, and getting it
+    wrong produced 22 false accusations in Gate G3 (pytest's
+    ``hookspec = HookspecMarker("pytest")``, then ``@hookspec(firstresult=True)``):
+    a variable bound to an instance is NOT the class. Calling it invokes
+    ``__call__``; only calling the imported class name itself invokes ``__init__``.
+    """
 
     wheel: str           # normalized distribution name: the surface key
     module: str          # module the object lives in
-    kind: str            # class | function | module | method
+    kind: str            # class | instance | function | module | method
     name: str = ""       # class, function or method name; "" for a module binding
     owner: str = ""      # for a method: the class that declares it
 
@@ -118,6 +132,13 @@ class _Skipped:
     open_surfaces: Dict[str, str] = field(default_factory=dict)
     missing_modules: Set[str] = field(default_factory=set)
     unresolved_calls: int = 0
+    tolerant_calls: int = 0
+    # Reach counters. They exist so a measurement run (Gate G3) can report how much of
+    # the domain was actually judged without re-implementing this walk — the number a
+    # precision claim rests on. They are never used to decide a finding.
+    import_sites: int = 0
+    judged_calls: int = 0
+    judged_keywords: int = 0
 
 
 # ---------------------------------------------------------------------------------
@@ -149,15 +170,46 @@ def _dotted_chain(node: ast.AST) -> Optional[List[str]]:
     return list(reversed(parts))
 
 
-def _catches_import_failure(handler: ast.ExceptHandler) -> bool:
+def _catches(handler: ast.ExceptHandler, names: frozenset) -> bool:
+    """True when this handler catches one of `names` (a bare except catches all)."""
     if handler.type is None:
-        return True  # a bare except catches everything, ImportError included
+        return True
     nodes = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     for node in nodes:
         name = _dotted_name(node)
-        if name and name.rsplit(".", 1)[-1] in _IMPORT_FAILURES:
+        if name and name.rsplit(".", 1)[-1] in names:
             return True
     return False
+
+
+def _catches_import_failure(handler: ast.ExceptHandler) -> bool:
+    return _catches(handler, _IMPORT_FAILURES)
+
+
+def _tolerant_calls(tree: ast.Module) -> Set[int]:
+    """Ids of Call nodes whose enclosing ``try`` expects the call to fail."""
+    guarded: Set[int] = set()
+
+    def visit(node: ast.AST, tolerant: bool) -> None:
+        if isinstance(node, ast.Try):
+            inner = tolerant or any(
+                _catches(handler, _TOLERANT_EXCEPTIONS) for handler in node.handlers
+            )
+            for statement in node.body:
+                visit(statement, inner)
+            for handler in node.handlers:
+                for statement in handler.body:
+                    visit(statement, tolerant)
+            for statement in list(node.orelse) + list(node.finalbody):
+                visit(statement, tolerant)
+            return
+        if tolerant and isinstance(node, ast.Call):
+            guarded.add(id(node))
+        for child in ast.iter_child_nodes(node):
+            visit(child, tolerant)
+
+    visit(tree, False)
+    return guarded
 
 
 def _collect_imports(tree: ast.Module, path: str) -> List[ImportBinding]:
@@ -279,14 +331,18 @@ def _binding_from_annotation(
     if head is None:
         return None
     if len(parts) == 1:
-        return head if head.kind == "class" else None
+        return (
+            TypeBinding(head.wheel, head.module, "instance", head.name)
+            if head.kind in ("class", "instance")
+            else None
+        )
     surface = surfaces.get(head.wheel)
     if surface is None or head.kind != "module":
         return None
     module = ".".join(parts[:-1])
     resolution = surface.resolve(module, parts[-1])
     if resolution.cls is not None:
-        return TypeBinding(head.wheel, resolution.module, "class", resolution.name)
+        return TypeBinding(head.wheel, resolution.module, "instance", resolution.name)
     return None
 
 
@@ -303,16 +359,23 @@ def _statement_bindings(
             if binding is None and isinstance(statement.value, ast.Call):
                 resolved = _resolve_callee(statement.value, env, surfaces)
                 if resolved is not None and resolved[1].kind == "class":
-                    binding = resolved[1]
+                    binding = _rebind_as_instance(resolved[1])
             if binding is not None:
                 env[statement.target.id] = binding
         elif isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call):
             resolved = _resolve_callee(statement.value, env, surfaces)
             if resolved is not None and resolved[1].kind == "class":
+                instance = _rebind_as_instance(resolved[1])
                 for target in statement.targets:
                     if isinstance(target, ast.Name):
-                        env[target.id] = resolved[1]
+                        env[target.id] = instance
     return env
+
+
+def _rebind_as_instance(binding: TypeBinding) -> TypeBinding:
+    """``x = Class(...)`` binds an INSTANCE. Calling ``x(...)`` goes to ``__call__``,
+    never to ``__init__`` — conflating the two is the Gate G3 pytest defect."""
+    return TypeBinding(binding.wheel, binding.module, "instance", binding.name)
 
 
 def _argument_bindings(
@@ -384,6 +447,36 @@ def _resolve_callee(
             ), "method"
         return None
 
+    if head.kind == "instance":
+        if len(chain) == 1:
+            # Calling an instance goes through `__call__`, NOT the constructor.
+            if surface.class_method(head.module, head.name, "__call__") is None:
+                return None
+            return chain[0], TypeBinding(
+                head.wheel, head.module, "instance_call", "__call__", owner=head.name
+            ), "instance_call"
+        if len(chain) == 2:
+            if surface.class_method(head.module, head.name, chain[1]) is None:
+                return None
+            return ".".join(chain), TypeBinding(
+                head.wheel, head.module, "method", chain[1], owner=head.name
+            ), "method"
+        if len(chain) == 3:
+            attribute = surface.attribute_class(head.module, head.name, chain[1])
+            if attribute is None:
+                return None
+            method_module, method_class = attribute
+            if surface.class_method(method_module, method_class, chain[2]) is None:
+                return None
+            return ".".join(chain), TypeBinding(
+                head.wheel, method_module, "method", chain[2], owner=method_class
+            ), "method"
+        return None
+
+    if head.kind == "method" and len(chain) == 1:
+        # A method's return type is not modelled, so nothing to resolve further.
+        return None
+
     if head.kind == "function" and len(chain) == 1:
         return chain[0], head, "function"
     return None
@@ -406,6 +499,8 @@ def _signature_for(
         return module.functions.get(binding.name) if module else None
     if kind == "method":
         return surface.class_method(binding.module, binding.owner, binding.name)
+    if kind == "instance_call":
+        return surface.class_method(binding.module, binding.owner, "__call__")
     return None
 
 
@@ -519,6 +614,7 @@ def _import_findings(
     findings: List[Finding] = []
     for binding in bindings:
         root = binding.module.split(".")[0]
+        skipped.import_sites += 1
         if root in local_roots or _is_stdlib(root):
             continue
         pin = pins.get(root)
@@ -577,6 +673,7 @@ def _call_findings(
 ) -> List[Finding]:
     """Judge keyword arguments at every call site whose callee we could resolve."""
     module_env = _module_env(tree, path, pins, surfaces, local_roots)
+    guarded = _tolerant_calls(tree)
     scopes: List[Tuple[Optional[ast.AST], Sequence[ast.stmt]]] = [(None, tree.body)]
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -590,6 +687,9 @@ def _call_findings(
             env.update(_argument_bindings(scope_node, module_env, surfaces))
         for node in _walk_scope(body):
             if not isinstance(node, ast.Call):
+                continue
+            if id(node) in guarded:
+                skipped.tolerant_calls += 1
                 continue
             if any(isinstance(argument, ast.Starred) for argument in node.args):
                 continue  # positional unpacking makes the call shape unknowable
@@ -611,6 +711,8 @@ def _call_findings(
             surface = surfaces.get(binding.wheel)
             if surface is None:
                 continue
+            skipped.judged_calls += 1
+            skipped.judged_keywords += len(keywords)
             for argument, keyword_line in keywords:
                 verdict = signature.judge_kwarg(argument)
                 if verdict == "present":
@@ -693,6 +795,12 @@ def _disclose(repo_context: dict, skipped: _Skipped, resolution) -> None:
             f"module(s) named by an import were not in the wheel: {names}",
             tuple(sorted(skipped.missing_modules)[:10]),
         )
+    if skipped.tolerant_calls:
+        report_coverage_issue(
+            repo_context, "sqg011_tolerant_calls",
+            f"{skipped.tolerant_calls} call(s) sit inside a try that expects "
+            "TypeError/AttributeError, so their arguments were not judged",
+        )
 
 
 async def check_sdk_hallucinations(diff: str, repo_context: dict) -> List[Finding]:
@@ -742,6 +850,7 @@ async def check_sdk_hallucinations(diff: str, repo_context: dict) -> List[Findin
         return []
 
     needed: Dict[str, PinnedDistribution] = {}
+    external_roots: Set[str] = set()
     for bindings in imports_by_file.values():
         for binding in bindings:
             # A plain `import pkg` has no symbol to judge, but it is how the module
@@ -752,9 +861,12 @@ async def check_sdk_hallucinations(diff: str, repo_context: dict) -> List[Findin
             root = binding.module.split(".")[0]
             if root in local_roots or _is_stdlib(root):
                 continue
+            external_roots.add(root)
             pin = resolution.get(root)
             if pin is not None:
                 needed[pin.name] = pin
+
+    considered = len(needed)
 
     capped = sorted(needed)
     if len(capped) > MAX_DISTRIBUTIONS:
@@ -811,4 +923,38 @@ async def check_sdk_hallucinations(diff: str, repo_context: dict) -> List[Findin
             skipped,
         )
     _disclose(repo_context, skipped, resolution)
+    stats = repo_context.get("sqg011_stats")
+    if isinstance(stats, dict):
+        # Telemetry for Gate G3, never an input to a decision.
+        resolved_roots = sum(
+            1
+            for root in external_roots
+            if (pin := resolution.get(root)) is not None
+            and (surface := surfaces.by_wheel.get(pin.name)) is not None
+            and surface.has_module(root)
+        )
+        stats.update({
+            "python_files": len(trees),
+            "import_sites": skipped.import_sites,
+            "external_roots": len(external_roots),
+            "roots_with_pin": sum(
+                1 for root in external_roots if resolution.get(root) is not None
+            ),
+            "roots_resolved": resolved_roots,
+            "distributions_pinned": len(resolution.pins),
+            "distributions_considered": considered,
+            "distributions_needed": len(needed),
+            "surfaces_loaded": len(surfaces.by_wheel),
+            "surfaces_unavailable": len(surfaces.unavailable),
+            "unavailable_reasons": [
+                f"{name}=={needed[name].version}: {reason.code}"
+                for name, reason in sorted(surfaces.unavailable.items())
+                if name in needed
+            ][:5],
+            "judged_calls": skipped.judged_calls,
+            "judged_keywords": skipped.judged_keywords,
+            "unresolved_calls": skipped.unresolved_calls,
+            "tolerant_calls": skipped.tolerant_calls,
+            "findings": len(findings),
+        })
     return findings

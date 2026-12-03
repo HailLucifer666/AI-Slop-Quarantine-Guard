@@ -527,6 +527,10 @@ class ModuleSurface:
     imports: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     wildcard: bool = False
     has_getattr: bool = False
+    # The module binds names by a route a syntax model cannot enumerate:
+    # ``globals()[...] = ...``, ``exec``, ``setattr`` on itself. Absence from such a
+    # namespace proves nothing, so `resolve` refuses (Gate G3, sqlalchemy/pydantic).
+    dynamic_names: bool = False
 
 
 @dataclass(frozen=True)
@@ -579,7 +583,7 @@ class WheelSurface:
             return Resolution("present", module, name, cls=mod.classes[name])
         if name in mod.functions:
             return Resolution("present", module, name, func=mod.functions[name])
-        if mod.wildcard or mod.has_getattr:
+        if mod.wildcard or mod.has_getattr or mod.dynamic_names:
             return Resolution("open")
         target = mod.imports.get(name)
         if target is not None:
@@ -647,6 +651,16 @@ def _decorator_name(node: ast.AST) -> str:
     return ""
 
 
+def _dotted_name(node: ast.AST) -> str:
+    """``a.b.c`` for a Name/Attribute chain; "" for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
 def _signature(node: Union[ast.FunctionDef, ast.AsyncFunctionDef], drop_first: bool) -> FunctionSignature:
     args = node.args
     params = [arg.arg for arg in args.args]
@@ -681,10 +695,10 @@ def _simple_annotation(node: Optional[ast.AST]) -> Optional[str]:
 
 
 def _iter_module_level(statements: List[ast.stmt]):
-    """Every statement that executes at module level, including inside if/try/with."""
+    """Every statement that executes at module level, including inside if/try/for/with."""
     for statement in statements:
         yield statement
-        if isinstance(statement, (ast.If, ast.Try)):
+        if isinstance(statement, (ast.If, ast.Try, ast.For, ast.While)):
             yield from _iter_module_level(statement.body)
             yield from _iter_module_level(statement.orelse)
             for handler in getattr(statement, "handlers", []):
@@ -692,6 +706,33 @@ def _iter_module_level(statements: List[ast.stmt]):
             yield from _iter_module_level(getattr(statement, "finalbody", []))
         elif isinstance(statement, (ast.With, ast.AsyncWith)):
             yield from _iter_module_level(statement.body)
+
+
+def _assign_target_names(target: ast.AST) -> List[ast.Name]:
+    """Every Name a single assignment target binds, including tuple unpacking.
+
+    SQLAlchemy binds four public constants with one shape this model originally
+    missed: ``(LABEL_STYLE_NONE, ...) = list(SelectLabelStyle)``. Reading only
+    ``ast.Name`` targets reported those constants ABSENT and produced three false
+    accusations against sqlmodel (Gate G3, 2026-12-03).
+    """
+    return [node for node in ast.walk(target) if isinstance(node, ast.Name)]
+
+
+def _binds_name_dynamically(target: ast.AST) -> bool:
+    """True when a target is a subscript/attribute (``globals()[x] = ...``)."""
+    return isinstance(target, (ast.Subscript, ast.Attribute))
+
+
+def _is_dynamic_execution(statement: ast.AST) -> bool:
+    """Module-level ``exec(...)``, ``globals().update(...)``, ``setattr(module, ...)``."""
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        return False
+    func = statement.value.func
+    name = _dotted_name(func)
+    if name in ("exec", "eval", "globals().update", "vars().update"):
+        return True
+    return name.startswith("setattr") or name.endswith(".update") and "globals" in name
 
 
 def _absolute_module(
@@ -774,8 +815,17 @@ def _module_surface(tree: ast.Module, dotted: str, is_package: bool) -> ModuleSu
                 statement.targets if isinstance(statement, ast.Assign) else [statement.target]
             )
             for target in targets:
-                if isinstance(target, ast.Name):
-                    surface.names.add(target.id)
+                for name_node in _assign_target_names(target):
+                    surface.names.add(name_node.id)
+                    if name_node.id == "__getattr__":
+                        # pydantic 2.x: `__getattr__ = getattr_migration(__name__)`.
+                        # A dynamically assigned module `__getattr__` is an OPEN
+                        # surface exactly like a `def __getattr__` (Gate G3).
+                        surface.has_getattr = True
+                if _binds_name_dynamically(target):
+                    surface.dynamic_names = True
+        elif _is_dynamic_execution(statement):
+            surface.dynamic_names = True
         elif isinstance(statement, ast.ImportFrom):
             if statement.module == "__future__":
                 continue

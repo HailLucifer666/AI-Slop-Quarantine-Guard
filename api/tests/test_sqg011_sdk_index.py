@@ -355,8 +355,183 @@ def test_a_namespace_package_is_visible_as_a_namespace():
     assert "google" not in surface.top_level
 
 
+def test_tuple_unpacking_binds_every_name():
+    """Gate G3, sqlalchemy: `(A, B, C, _) = list(Enum)` binds three public names.
+    Reading only `ast.Name` targets reported them ABSENT and accused sqlmodel."""
+    surface = _surface({
+        "sdk/_consts.py": (
+            "class Style:\n"
+            "    ONE = 0\n"
+            "    TWO = 1\n"
+            "\n"
+            "(\n"
+            "    STYLE_ONE,\n"
+            "    STYLE_TWO,\n"
+            "    _,\n"
+            ") = [m.value for m in Style]\n"
+        ),
+    })
+    assert surface.resolve("sdk._consts", "STYLE_ONE").kind == "unknown"
+    assert surface.resolve("sdk._consts", "STYLE_TWO").kind == "unknown"
+
+
+def test_a_dynamically_assigned_module_getattr_is_open():
+    """Gate G3, pydantic: `__getattr__ = getattr_migration(__name__)`."""
+    surface = _surface({
+        "sdk/__init__.py": (
+            "from ._migration import getattr_migration\n"
+            "__getattr__ = getattr_migration(__name__)\n"
+        ),
+    })
+    assert surface.module("sdk").has_getattr is True
+    assert surface.resolve("sdk", "Anything").kind == "open"
+
+
+def test_globals_subscript_assignment_makes_the_surface_open():
+    surface = _surface({
+        "sdk/__init__.py": "globals()['DYNAMIC'] = 1\n",
+    })
+    assert surface.module("sdk").dynamic_names is True
+    assert surface.resolve("sdk", "DYNAMIC").kind == "open"
+
+
 def test_judge_kwarg_on_a_plain_signature():
     signature = FunctionSignature(params=("a",), keyword_only=("b",))
     assert signature.judge_kwarg("a") == "present"
     assert signature.judge_kwarg("b") == "present"
     assert signature.judge_kwarg("c") == "absent"
+
+
+# --- the wheel fetch boundary ------------------------------------------------------
+#
+# This is the code that decides whether a claim may exist at all: an unverified
+# download, a size-cap bypass, or a 5xx mistaken for a 404 would each turn the rule
+# into a liar. MockTransport keeps the tests hermetic while exercising the real path.
+
+import asyncio  # noqa: E402
+import hashlib  # noqa: E402
+
+import httpx  # noqa: E402
+
+from app import sdk_index  # noqa: E402
+from app.sdk_index import fetch_sdk_surface  # noqa: E402
+
+
+def _pypi_json(*, filename="sdk-1.0.0-py3-none-any.whl", data=b"", size=None,
+               digest=None, url="https://files.example/sdk.whl",
+               packagetype="bdist_wheel") -> dict:
+    return {
+        "urls": [{
+            "packagetype": packagetype,
+            "filename": filename,
+            "url": url,
+            "size": len(data) if size is None else size,
+            "digests": {"sha256": digest if digest is not None
+                        else hashlib.sha256(data).hexdigest()},
+        }]
+    }
+
+
+def _fetch(handler, monkeypatch=None, tmp_path=None):
+    if monkeypatch is not None and tmp_path is not None:
+        monkeypatch.setenv("SQG_SDK_CACHE", str(tmp_path / "cache"))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        return asyncio.run(fetch_sdk_surface("sdk", "1.0.0", client=client))
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_a_404_for_the_pinned_version_is_named_not_guessed():
+    result = _fetch(lambda request: httpx.Response(404))
+    assert isinstance(result, SurfaceUnavailable)
+    assert result.code == "sqg011_version_not_on_pypi"
+
+
+def test_a_registry_outage_is_named():
+    result = _fetch(lambda request: httpx.Response(503))
+    assert isinstance(result, SurfaceUnavailable)
+    assert result.code == "sqg011_registry_outage"
+
+
+def test_an_sdist_only_release_is_named():
+    body = _pypi_json(filename="sdk-1.0.0.tar.gz", data=b"x",
+                      packagetype="sdist")
+    result = _fetch(lambda request: httpx.Response(200, json=body))
+    assert isinstance(result, SurfaceUnavailable)
+    assert result.code == "sqg011_no_wheel"
+
+
+def test_an_oversized_wheel_is_refused_before_downloading(monkeypatch, tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        body = _pypi_json(size=sdk_index.MAX_WHEEL_BYTES + 1)
+        return httpx.Response(200, json=body)
+
+    result = _fetch(handler, monkeypatch, tmp_path)
+    assert isinstance(result, SurfaceUnavailable)
+    assert result.code == "sqg011_wheel_too_large"
+    # The cap must be enforced from the DECLARED size: one request, no download.
+    assert len(calls) == 1
+
+
+def test_a_digest_mismatch_is_refused(monkeypatch, tmp_path):
+    wheel = _wheel({"sdk/__init__.pyi": "def thing(): ...\n"})
+    body = _pypi_json(data=wheel, digest="0" * 64)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "pypi.org" in str(request.url):
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, content=wheel)
+
+    result = _fetch(handler, monkeypatch, tmp_path)
+    assert isinstance(result, SurfaceUnavailable)
+    assert result.code == "sqg011_hash_mismatch"
+
+
+def test_a_verified_wheel_is_read_and_cached(monkeypatch, tmp_path):
+    wheel = _wheel({"sdk/__init__.pyi": "def thing(): ...\n"})
+    body = _pypi_json(data=wheel)
+    downloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "pypi.org" in str(request.url):
+            return httpx.Response(200, json=body)
+        downloads.append(str(request.url))
+        return httpx.Response(200, content=wheel)
+
+    result = _fetch(handler, monkeypatch, tmp_path)
+    assert isinstance(result, WheelSurface)
+    assert result.version == "1.0.0"
+    assert result.module("sdk") is not None
+    assert len(downloads) == 1
+
+    # Second call: the cache answers, and the digest is re-verified on read.
+    again = _fetch(handler, monkeypatch, tmp_path)
+    assert isinstance(again, WheelSurface)
+    assert len(downloads) == 1
+
+
+def test_a_pure_python_wheel_is_preferred_over_a_platform_wheel():
+    wheel = _wheel({"sdk/__init__.pyi": ""})
+    body = {
+        "urls": [
+            {"packagetype": "bdist_wheel", "filename": "sdk-1.0.0-cp313-cp313-win_amd64.whl",
+             "url": "https://files.example/win.whl", "size": len(wheel),
+             "digests": {"sha256": hashlib.sha256(wheel).hexdigest()}},
+            {"packagetype": "bdist_wheel", "filename": "sdk-1.0.0-py3-none-any.whl",
+             "url": "https://files.example/pure.whl", "size": len(wheel),
+             "digests": {"sha256": hashlib.sha256(wheel).hexdigest()}},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "pypi.org" in str(request.url):
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, content=wheel)
+
+    result = _fetch(handler)
+    assert isinstance(result, WheelSurface)
+    assert result.wheel_url.endswith("pure.whl")

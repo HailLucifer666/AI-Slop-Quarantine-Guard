@@ -259,10 +259,136 @@ def test_a_starred_argument_refuses_the_judgement():
     assert _run(ctx) == []
 
 
+MARKER_STUB = """\
+class Marker:
+    def __init__(self, *, project_name: str = ""): ...
+    def __call__(self, *, firstresult: bool = False, historic: bool = False): ...
+    def register(self, *, name: str = ""): ...
+"""
+
+
+def _marker_surface():
+    wheel = _wheel_stub({
+        "sdk/__init__.pyi": "from ._marker import Marker as Marker\n",
+        "sdk/_marker.pyi": MARKER_STUB,
+    })
+    return surface_from_wheel_bytes(wheel, "sdk", "1.0.0")
+
+
+def test_an_instance_bound_from_a_constructor_is_not_its_class():
+    """Gate G3, pytest (2026-12-03): `hookspec = HookspecMarker("pytest")`, then
+    `@hookspec(firstresult=True)`. Judging that call against `__init__` produced 22
+    false accusations on working code. A bound instance is not its class."""
+    ctx = _ctx({
+        **PINNED,
+        "conftest.py": (
+            "from sdk import Marker\n"
+            "spec = Marker(project_name='pytest')\n\n"
+            "@spec(firstresult=True)\n"
+            "def hook(firstresult):\n"
+            "    return None\n"
+        ),
+    }, result=_marker_surface())
+    assert _run(ctx) == []
+
+
+def test_calling_an_instance_is_judged_against_dunder_call():
+    ctx = _ctx({
+        **PINNED,
+        "conftest.py": (
+            "from sdk import Marker\n"
+            "spec = Marker(project_name='pytest')\n"
+            "spec(firstresult=True)\n"
+        ),
+    }, result=_marker_surface())
+    assert _run(ctx) == []  # firstresult IS accepted by __call__
+
+
+def test_a_keyword_dunder_call_does_not_accept_is_still_reported():
+    ctx = _ctx({
+        **PINNED,
+        "conftest.py": (
+            "from sdk import Marker\n"
+            "spec = Marker(project_name='pytest')\n"
+            "spec(no_such_option=True)\n"
+        ),
+    }, result=_marker_surface())
+    findings = finalize(_run(ctx))
+    assert len(findings) == 1
+    assert "no_such_option" in findings[0].message
+
+
+def test_an_instance_method_call_is_judged_on_the_method():
+    ctx = _ctx({
+        **PINNED,
+        "conftest.py": (
+            "from sdk import Marker\n"
+            "spec = Marker(project_name='pytest')\n"
+            "spec.register(nonsense=True)\n"
+        ),
+    }, result=_marker_surface())
+    findings = finalize(_run(ctx))
+    assert len(findings) == 1
+    assert "spec.register" in findings[0].message
+
+
+def test_a_call_inside_a_tolerant_try_is_not_judged():
+    """Gate G3, flask: `try: CliRunner(mix_stderr=False) except (DeprecationWarning,
+    TypeError): CliRunner()` is a deliberate compatibility probe. The call is expected
+    to fail, so a keyword claim about it is unsound."""
+    ctx = _ctx({
+        **PINNED,
+        "tests/test_cli.py": (
+            "from sdk import Client\n\n"
+            "def make():\n"
+            "    try:\n"
+            "        return Client(max_output_tokens=1)\n"
+            "    except TypeError:\n"
+            "        return Client()\n"
+        ),
+    })
+    assert _run(ctx) == []
+    assert "sqg011_tolerant_calls" in _codes(ctx)
+
+
+def test_the_same_call_outside_a_try_is_still_reported():
+    ctx = _ctx({
+        **PINNED,
+        "tests/test_cli.py": (
+            "from sdk import Client\n\n"
+            "def make():\n"
+            "    try:\n"
+            "        return Client()\n"
+            "    except TypeError:\n"
+            "        return Client(max_output_tokens=1)\n"
+        ),
+    })
+    findings = finalize(_run(ctx))
+    assert len(findings) == 1
+    assert findings[0].line_start == 7
+
+
 def test_a_python_file_that_does_not_parse_is_disclosed():
     ctx = _ctx({**PINNED, "app/broken.py": "def broken(:\n"})
     assert _run(ctx) == []
     assert "sqg011_python_parse_failed" in _codes(ctx)
+
+
+def test_stats_record_reach_without_changing_the_findings():
+    """Gate G3 rests on these numbers, so they must be measured by the real walk."""
+    ctx = _ctx({
+        **PINNED,
+        "app/main.py": "from sdk import Client\nClient(api_key='x')\n",
+    })
+    stats: dict = {}
+    ctx["sqg011_stats"] = stats
+    assert _run(ctx) == []
+    assert stats["external_roots"] == 1
+    assert stats["roots_resolved"] == 1
+    assert stats["distributions_pinned"] == 1
+    assert stats["judged_calls"] == 1
+    assert stats["judged_keywords"] == 1
+    assert stats["findings"] == 0
 
 
 def test_the_distribution_cap_is_disclosed_not_silent():
