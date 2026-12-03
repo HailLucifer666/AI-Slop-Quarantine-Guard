@@ -88,6 +88,12 @@ async def create_scan(source: str, ref: str, tenant_id: Optional[int] = None) ->
     on.
     """
     async with async_session() as session:
+        # The GUC must be set for the INSERT as well as for a SELECT: a PostgreSQL
+        # RLS policy with a WITH CHECK rejects a row whose tenant does not match
+        # `current_setting('app.tenant_id')`. Writing the correct tenant_id into the
+        # row is not the same thing, and the difference only shows on Postgres.
+        if tenant_id is not None:
+            await set_session_tenant(session, tenant_id)
         scan = Scan(source=source, ref=ref, status="queued", tenant_id=tenant_id)
         session.add(scan)
         await session.flush()  # assigns scan.id without closing the transaction
@@ -268,6 +274,13 @@ async def complete_scan(scan_id: int, result: dict) -> None:
         if scan is None:
             logger.warning("complete_scan: scan_id=%s not found, result dropped", scan_id)
             return
+        # NOTE: the tenant cannot be scoped HERE, and that is not an oversight. This
+        # method must READ the row to learn which tenant it belongs to, so a session
+        # that cannot see across tenants returns None and the result is dropped
+        # silently. The worker therefore runs as a role that can cross tenants
+        # (`BYPASSRLS`), which `tenants.assert_worker_can_cross_tenants` refuses to
+        # start without on PostgreSQL. Setting the GUC after the read would be a
+        # no-op on the read that mattered.
         scan.status = "completed"
         scan.files_scanned = analytics.get("files_scanned", 0)
         scan.files_skipped = analytics.get("files_skipped", 0)

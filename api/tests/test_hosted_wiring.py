@@ -372,6 +372,81 @@ def test_the_startup_guard_warns_when_the_database_cannot_enforce_rls(monkeypatc
     assert "row-level security is NOT enforced" in warning
 
 
+@pytest.mark.asyncio
+async def test_create_scan_applies_the_tenant_before_the_insert(db, monkeypatch):
+    """The row's tenant_id satisfies nothing on Postgres; the GUC satisfies the CHECK."""
+    recorded = []
+
+    async def record(_session, tenant_id):
+        recorded.append(tenant_id)
+
+    monkeypatch.setattr(store, "set_session_tenant", record)
+    await store.create_scan("local", "/x", tenant_id=7)
+    assert recorded == [7]
+
+    recorded.clear()
+    await store.create_scan("local", "/anon", tenant_id=None)
+    assert recorded == [], "None is open mode; applying it would be theatre"
+
+
+# --- the worker must be able to cross tenants -------------------------------------
+
+class _RoleResult:
+    def __init__(self, value) -> None:
+        self._value = value
+
+    def scalar(self):
+        return self._value
+
+
+class _RoleSession:
+    def __init__(self, value) -> None:
+        self._value = value
+
+    async def execute(self, _statement):
+        return _RoleResult(self._value)
+
+
+class _Engine:
+    class _Dialect:
+        name = "postgresql"
+
+    dialect = _Dialect()
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_cannot_cross_tenants_refuses_to_start(monkeypatch):
+    """Without BYPASSRLS the worker reads no scan rows and completes nothing, silently."""
+    import app.db.session as db_session
+
+    from app.tenants import assert_worker_can_cross_tenants
+
+    monkeypatch.setattr(settings, "tenant_mode", True)
+    monkeypatch.setattr(db_session, "engine", _Engine())
+    with pytest.raises(RuntimeError, match="BYPASSRLS"):
+        await assert_worker_can_cross_tenants(_RoleSession(False))
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_bypasses_rls_starts(monkeypatch):
+    import app.db.session as db_session
+
+    from app.tenants import assert_worker_can_cross_tenants
+
+    monkeypatch.setattr(settings, "tenant_mode", True)
+    monkeypatch.setattr(db_session, "engine", _Engine())
+    await assert_worker_can_cross_tenants(_RoleSession(True))
+
+
+@pytest.mark.asyncio
+async def test_the_worker_check_is_a_noop_without_tenancy(monkeypatch):
+    from app.tenants import assert_worker_can_cross_tenants
+
+    monkeypatch.setattr(settings, "tenant_mode", False)
+    # A session that would blow up if the query ran: absence of tenancy means no query.
+    await assert_worker_can_cross_tenants(_RoleSession(False))
+
+
 # --- the router is actually wired to the scoped paths -----------------------------
 
 def test_the_read_endpoints_take_the_tenant_dependency():

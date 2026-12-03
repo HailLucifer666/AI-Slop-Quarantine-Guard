@@ -272,3 +272,42 @@ def verify_tenant_wiring() -> Optional[str]:
             "every query carrying its tenant predicate."
         )
     return None
+
+
+async def assert_worker_can_cross_tenants(session) -> None:
+    """Refuse to run a tenant-mode worker whose role cannot see across tenants.
+
+    The worker is the one component that is CROSS-tenant by construction: it picks up a
+    job without knowing whose it is, then reads the scan row to learn the tenant.
+    `scan_outbox.claim_due` scans every tenant's due rows for the same reason. Under
+    `FORCE ROW LEVEL SECURITY` both read nothing, so `complete_scan` logs "result
+    dropped" and every scan completes invisibly — a fail-closed but silent failure, and
+    the worst kind to debug.
+
+    So the requirement is stated and checked rather than assumed: the worker's database
+    role must have BYPASSRLS (or the deployment must run one worker per tenant, which is
+    a different design). A no-op unless tenancy is on over PostgreSQL.
+    """
+    from app.config import settings
+
+    if not settings.tenant_mode:
+        return
+
+    from sqlalchemy import text
+
+    from app.db.session import engine
+
+    if getattr(getattr(engine, "dialect", None), "name", "") != "postgresql":
+        return  # the non-Postgres warning already covers this deployment
+
+    result = await session.execute(
+        text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+    )
+    bypass = result.scalar()
+    if bypass is not True:
+        raise RuntimeError(
+            "TENANT_MODE is on over PostgreSQL but the worker's database role has "
+            f"BYPASSRLS = {bypass!r}, so it cannot see across tenants. It would read "
+            "no scan rows and complete nothing, silently. Grant the worker role "
+            "BYPASSRLS (the API role does NOT need it) or run one worker per tenant."
+        )

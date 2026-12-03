@@ -34,6 +34,14 @@ THE `last_error` COLUMN RECORDS THE OUTCOME OF THE LAST ATTEMPT, not only errors
 dispatched row with "skipped: no destination" was handled correctly and had nowhere to
 send; an empty note beside a `dispatched_at` means delivered without comment. Nothing
 here invents a second column for that distinction.
+
+CROSS-TENANT BY CONSTRUCTION. `claim_due` selects every tenant's due rows — it cannot
+filter by tenant, because the dispatcher learns a row's tenant by reading the row. Under
+`FORCE ROW LEVEL SECURITY` that select returns nothing, so the outbox would drain silently
+on PostgreSQL. The worker role is therefore required to hold BYPASSRLS, and
+`tenants.assert_worker_can_cross_tenants` refuses to start a tenant-mode worker without
+it. This is the one place tenancy and the outbox intersect, and it is a deployment
+requirement rather than something code can paper over.
 """
 
 from __future__ import annotations

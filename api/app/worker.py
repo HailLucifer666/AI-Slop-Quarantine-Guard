@@ -715,6 +715,15 @@ async def run_worker() -> None:
     if wiring_warning:
         logger.warning("hosted-mode warning: %s", wiring_warning)
 
+    # The worker is cross-tenant by construction (it completes scans without knowing
+    # whose they are), so on PostgreSQL it needs a role that can see across tenants.
+    # Refusing here beats completing every scan invisibly.
+    from app import store as _store
+    from app.tenants import assert_worker_can_cross_tenants
+
+    async with _store.async_session() as session:
+        await assert_worker_can_cross_tenants(session)
+
     await _recover_startup_state()
 
     logger.info("worker started, consuming %s + %s", WEBHOOK_QUEUE_KEY, SCAN_QUEUE_KEY)
