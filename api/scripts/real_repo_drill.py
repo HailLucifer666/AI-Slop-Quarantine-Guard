@@ -193,17 +193,27 @@ def _render(runs: List[RepoRun], generated_on: str) -> str:
         for scan in (run.online, run.offline)
         if scan and scan.dead
     ]
+    unavailable = [run.repo for run in runs if not run.available]
     lines.append("## Verdict")
     lines.append("")
-    if dead_runs:
-        lines.append("**FAIL** — a check did not finish on:")
-        for entry in dead_runs:
-            lines.append(f"- {entry}")
-        lines.append("")
-        lines.append(
-            "Zero findings from a dead analyzer reads as a pass and is not one. This run "
-            "does not support any claim about the rules that died."
-        )
+    if dead_runs or unavailable:
+        if unavailable:
+            lines.append(
+                "**FAIL** — these repositories were not measured at all: "
+                + ", ".join(f"`{name}`" for name in unavailable)
+                + ". The drill's claim is about repositories it actually cloned, so an "
+                "UNAVAILABLE row is not a pass and this document does not report one."
+            )
+            lines.append("")
+        if dead_runs:
+            lines.append("**FAIL** — a check did not finish on:")
+            for entry in dead_runs:
+                lines.append(f"- {entry}")
+            lines.append("")
+            lines.append(
+                "Zero findings from a dead analyzer reads as a pass and is not one. This run "
+                "does not support any claim about the rules that died."
+            )
     else:
         lines.append(
             "**PASS** — every applicable check finished on all three repositories, in both "

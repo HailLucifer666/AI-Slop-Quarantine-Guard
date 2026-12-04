@@ -26,6 +26,13 @@ when the selecting transaction ends, which let two workers dispatch the same row
 (independent review, 2026-12-03). A worker that dies mid-dispatch leaves an expired
 lease and the row is claimed again.
 
+SCOPE OF THAT LEASE, stated because it is easy to over-read: 60 seconds proves
+single-claim ownership for a batch that finishes inside it. One `dispatch_outbox_once`
+pass can run `limit` (50) rows × `WEBHOOK_TIMEOUT_S` (10s), so a slow receiver can
+outlive the lease and a second worker may re-claim rows mid-batch. Delivery is
+at-least-once, so duplicates are tolerated rather than lost — but the lease bounds
+DUPLICATION, it does not eliminate it (independent review, 2026-12-04).
+
 Delivery is at-least-once. A crash between dispatch and the `dispatched_at` stamp will
 re-send, which is why a consumer must be idempotent on `outbox_id` — the standard
 trade, and the honest one: at-most-once silently loses side effects.
@@ -79,7 +86,13 @@ class OutboxRow:
 
 
 def backoff_for(attempts: int) -> timedelta:
-    """Exponential backoff from one minute, capped. attempts=0 → 1 min."""
+    """Exponential backoff from one minute, capped.
+
+    ``attempts`` is the count BEFORE this failure is recorded in one reading and AFTER
+    in another, so state the mapping rather than a phrase: 1 -> 2 min, 2 -> 4 min, ...
+    to the 6h cap. `mark_failed` increments `attempts` first, so the FIRST retry after a
+    failure is 2 minutes, not 1 (independent review, 2026-12-04).
+    """
     seconds = min(60 * (2 ** max(0, attempts)), int(MAX_BACKOFF.total_seconds()))
     return timedelta(seconds=seconds)
 
@@ -153,7 +166,10 @@ async def mark_dispatched(session, row_ids: Iterable[int], outcome: str = "") ->
     """Stamp `dispatched_at`, and record the delivery note when there is one.
 
     ``outcome`` lands in `last_error` because the column is "what happened on the last
-    attempt" — see the module docstring. Empty means delivered without comment.
+    attempt" — see the module docstring. Empty CLEARS the field: leaving a previous
+    attempt's failure text on a row that has since been delivered made "delivered with a
+    stale error" indistinguishable from "delivered without comment" (independent review,
+    2026-12-04).
     """
     from app.db.models import ScanOutbox
 
@@ -164,8 +180,7 @@ async def mark_dispatched(session, row_ids: Iterable[int], outcome: str = "") ->
         select(ScanOutbox).where(ScanOutbox.id.in_(ids))
     )).scalars():
         row.dispatched_at = datetime.utcnow()
-        if outcome:
-            row.last_error = outcome[:2000]
+        row.last_error = outcome[:2000] if outcome else None
     await session.commit()
 
 

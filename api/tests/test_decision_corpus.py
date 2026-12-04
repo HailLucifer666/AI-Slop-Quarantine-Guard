@@ -26,6 +26,8 @@ PROBE LOG (both run 2026-12-04 against the real corpus, then restored):
     "keys off the fact, not the shape" checkable.
 """
 
+from pathlib import Path
+
 import pytest
 
 from app.coverage import CAPABILITIES
@@ -136,3 +138,51 @@ def test_each_mutation_is_declared_once_and_never_mutates_itself():
     assert not set(mutations) & {e.fixture for e in EXPECTATIONS}, (
         "a mutation directory must not also be a scored fixture"
     )
+
+
+def test_the_web_rule_catalog_matches_capabilities():
+    """The dashboard's rule list and the engine's rule list must name the same set.
+
+    The backend list is derived (`store.RULE_IDS = frozenset(CAPABILITIES)`), but the web
+    catalogue is TypeScript — a different language at build time — so it is the one place
+    a new rule needs a human. That human forgot five times: SQG010-SQG014 shipped after
+    `web/lib/checks.ts` was written, and their findings were counted in the dashboard
+    total while appearing in no breakdown (independent review, 2026-12-04). This test
+    reads the catalogue as TEXT and compares the set, so a missing entry fails CI instead
+    of vanishing from a chart.
+    """
+    import re
+
+    catalogue = Path(__file__).resolve().parents[2] / "web" / "lib" / "checks.ts"
+    assert catalogue.is_file(), f"web catalogue not found at {catalogue}"
+    listed = set(re.findall(r"^\s*(SQG\d{3}):\s*\{", catalogue.read_text(encoding="utf-8"), re.M))
+    assert listed == set(CAPABILITIES), (
+        f"web/lib/checks.ts lists {sorted(listed)}; CAPABILITIES is {sorted(CAPABILITIES)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_method_shaped_refusal_is_DISCLOSED_not_silent():
+    """Refusing to judge is only honest if the refusal is announced.
+
+    The fixture proves the rule stays silent; nothing proved it also reports WHY. Delete
+    the `report_coverage_issue` block and every test still passed — the difference
+    between an honest refusal and an unannounced amnesty was unguarded (independent
+    review, 2026-12-04).
+    """
+    from app.ingest import walk_dir
+    from app.scan import run_scan
+    from tests.replay_facts import REPLAY_OVERRIDES
+
+    ingested = walk_dir(str(Path(__file__).resolve().parent / "fixtures" / "proof_corpus"
+                           / "sdk-method-shaped-signature"))
+    result = await run_scan(ingested.files, ingested.skipped, overrides=REPLAY_OVERRIDES)
+    assert not result["findings"]
+    # The coverage row carries the reason in `detail` (with its issue code) and names
+    # the affected artefact in `not_covered`.
+    sqg011 = next(r for r in result["coverage"]["rules"] if r["rule_id"] == "SQG011")
+    assert sqg011["status"] == "partial"
+    assert "sqg011_method_shaped_signature" in (sqg011.get("detail") or ""), (
+        f"the refusal was silent: {sqg011.get('detail')!r}"
+    )
+    assert any("SpecialForm" in item for item in sqg011.get("not_covered", []))

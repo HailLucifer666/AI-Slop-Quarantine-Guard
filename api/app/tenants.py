@@ -78,9 +78,16 @@ def evaluate_quota(used: int, limit: int) -> QuotaDecision:
 
 
 async def used_scans_since(session, tenant_id: int, since: datetime) -> int:
-    """How many scans this tenant created since `since` — the quota numerator."""
+    """How many scans this tenant created since `since` — the quota numerator.
+
+    The GUC is set FIRST. Without it, PostgreSQL's fail-closed policy filters every row,
+    the count is 0, and `evaluate_quota` allows unlimited scans — a tenant on a 100/day
+    plan could scan forever. The quota only bit on SQLite, the one deployment that does
+    not claim the guarantee (independent review, 2026-12-04).
+    """
     from app.db.models import Scan
 
+    await set_session_tenant(session, tenant_id)
     statement = select(func.count(Scan.id)).where(
         Scan.tenant_id == tenant_id, Scan.created_at >= since
     )
@@ -274,6 +281,56 @@ def verify_tenant_wiring() -> Optional[str]:
     return None
 
 
+async def verify_rls_posture() -> Optional[str]:
+    """Ask the CATALOG whether isolation is enforced, and return a warning if not.
+
+    `verify_tenant_wiring` answers a different question — "is this PostgreSQL?" — and a
+    dialect check is not the same as a guarantee. Three cells it could not see
+    (independent review, 2026-12-04):
+
+    * a PostgreSQL database built by `init_db`/`create_all` rather than
+      `alembic upgrade head` has no `tenant_isolation` policies, so the dialect check
+      passes while isolation rests only on the SQL predicate;
+    * a role with BYPASSRLS makes the policies inert;
+    * the INVERSE deployment: 0003 forces RLS unconditionally, so PostgreSQL with
+      TENANT_MODE off can neither insert a scan (WITH CHECK) nor read one. A
+      single-install Postgres deployment is broken and was completely silent.
+
+    Warning only: refusing here would block a fresh dev database that has not been
+    migrated yet. The authority is `app.posture.rls_posture`, also at
+    `/api/health/posture`.
+    """
+    from app.config import settings
+    from app.db.session import engine
+
+    if getattr(getattr(engine, "dialect", None), "name", "") != "postgresql":
+        return None
+
+    from app.posture import posture_summary
+
+    summary = await posture_summary(engine)
+    if not summary.get("supported"):
+        return None
+    enforced = bool(summary.get("all_isolated"))
+    if enforced and not settings.tenant_mode:
+        return (
+            "row-level security is ENFORCED but TENANT_MODE is off: this deployment "
+            "cannot insert or read scans (the policy is fail-closed). Either set "
+            "TENANT_MODE with tenant keys, or run without the tenancy migrations."
+        )
+    if settings.tenant_mode and not enforced:
+        tables = [
+            entry.get("table") for entry in summary.get("tables", [])
+            if not entry.get("isolated")
+        ]
+        return (
+            "TENANT_MODE is on but row-level security is NOT enforced on: "
+            f"{', '.join(str(t) for t in tables) or 'unknown tables'}. Isolation rests "
+            "on every query carrying its tenant predicate."
+        )
+    return None
+
+
 async def assert_worker_can_cross_tenants(session) -> None:
     """Refuse to run a tenant-mode worker whose role cannot see across tenants.
 
@@ -300,14 +357,19 @@ async def assert_worker_can_cross_tenants(session) -> None:
     if getattr(getattr(engine, "dialect", None), "name", "") != "postgresql":
         return  # the non-Postgres warning already covers this deployment
 
+    # A SUPERUSER bypasses row security too, and `rolbypassrls` is a separate attribute
+    # that is FALSE for a superuser created by initdb. Checking only the attribute
+    # refused a valid deployment and told the operator to grant something it did not
+    # need (independent review, 2026-12-04).
     result = await session.execute(
-        text("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+        text("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
     )
     bypass = result.scalar()
     if bypass is not True:
         raise RuntimeError(
-            "TENANT_MODE is on over PostgreSQL but the worker's database role has "
-            f"BYPASSRLS = {bypass!r}, so it cannot see across tenants. It would read "
-            "no scan rows and complete nothing, silently. Grant the worker role "
-            "BYPASSRLS (the API role does NOT need it) or run one worker per tenant."
+            "TENANT_MODE is on over PostgreSQL but the worker's database role is "
+            f"neither superuser nor BYPASSRLS ({bypass!r}), so it cannot see across "
+            "tenants. It would read no scan rows and complete nothing, silently. Grant "
+            "the worker role BYPASSRLS (the API role does NOT need it) or run one "
+            "worker per tenant."
         )

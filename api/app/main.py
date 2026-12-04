@@ -93,11 +93,18 @@ async def lifespan(_app: FastAPI):
     await init_db()
     # Tenant mode claims an isolation guarantee; check the claim before serving, and
     # refuse to start on an unwired read path (see tenants.verify_tenant_wiring).
-    from app.tenants import verify_tenant_wiring
+    from app.tenants import verify_rls_posture, verify_tenant_wiring
 
     warning = verify_tenant_wiring()
     if warning:
         logger.warning("hosted-mode warning: %s", warning)
+    # The dialect is not the guarantee. Ask the catalog whether the policies are actually
+    # enforced, and say so loudly when the deployment claims isolation it does not have —
+    # or when 0003's forced RLS is on while TENANT_MODE is off, which makes a
+    # single-install PostgreSQL unable to read or write scans at all.
+    posture_warning = await verify_rls_posture()
+    if posture_warning:
+        logger.warning("rls posture: %s", posture_warning)
     # Clear anything already stranded by a past worker crash before serving traffic,
     # so the dashboard doesn't open on a stuck "running" scan.
     try:

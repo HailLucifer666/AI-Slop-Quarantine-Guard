@@ -709,11 +709,14 @@ async def run_worker() -> None:
 
     # Refuse to run a tenant-mode worker whose read paths are not tenant-scoped, and
     # warn loudly when the database cannot enforce the isolation being claimed.
-    from app.tenants import verify_tenant_wiring
+    from app.tenants import verify_rls_posture, verify_tenant_wiring
 
     wiring_warning = verify_tenant_wiring()
     if wiring_warning:
         logger.warning("hosted-mode warning: %s", wiring_warning)
+    posture_warning = await verify_rls_posture()
+    if posture_warning:
+        logger.warning("rls posture: %s", posture_warning)
 
     # The worker is cross-tenant by construction (it completes scans without knowing
     # whose they are), so on PostgreSQL it needs a role that can see across tenants.

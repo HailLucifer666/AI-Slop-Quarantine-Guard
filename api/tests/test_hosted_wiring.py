@@ -455,6 +455,117 @@ async def test_the_worker_check_is_a_noop_without_tenancy(monkeypatch):
     await assert_worker_can_cross_tenants(_RoleSession(False))
 
 
+@pytest.mark.asyncio
+async def test_every_read_path_applies_the_tenant_guc(db, monkeypatch):
+    """Deleting the `set_session_tenant` call must fail a test.
+
+    Every tenant test runs on SQLite, where the GUC is a deliberate no-op and the
+    `Scan.tenant_id == :t` predicate alone satisfies them — so the load-bearing half of
+    the fix was unguarded: delete `_scope_to_tenant`'s call and the whole hosted suite
+    stayed green while every PostgreSQL read returned zero rows (independent review,
+    2026-12-04).
+    """
+    factory, _engine = db
+    seen = []
+
+    async def record(_session, tenant_id):
+        seen.append(tenant_id)
+
+    monkeypatch.setattr(store, "set_session_tenant", record)
+    await _completed_scan(factory, tenant_id=1, ref="/t1")
+
+    for call in (
+        lambda: store.get_scan(1, tenant_id=1),
+        lambda: store.list_scans(tenant_id=1),
+        lambda: store.count_scans(tenant_id=1),
+        lambda: store.summarize_scans(tenant_id=1),
+    ):
+        seen.clear()
+        await call()
+        assert seen == [1], f"the GUC was not applied by {call}: {seen}"
+
+
+@pytest.mark.asyncio
+async def test_used_scans_since_applies_the_guc(db, monkeypatch):
+    """The quota numerator is a read like any other: unscoped it counts ZERO on Postgres.
+
+    Zero is allowed by `evaluate_quota`, so the quota silently stopped biting on the one
+    deployment that claims the guarantee — a tenant on a 100/day plan could scan forever
+    (independent review, 2026-12-04).
+    """
+    from app.tenants import rolling_day, used_scans_since
+
+    factory, _engine = db
+    seen = []
+
+    async def record(_session, tenant_id):
+        seen.append(tenant_id)
+
+    monkeypatch.setattr("app.tenants.set_session_tenant", record)
+    async with factory() as session:
+        await used_scans_since(session, 5, rolling_day())
+    assert seen == [5]
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_eventually_succeeds_clears_the_old_error(db, monkeypatch):
+    """`last_error` is the LAST attempt's outcome, so success must wipe it.
+
+    Otherwise a row that failed once and then delivered keeps the old failure text, and
+    an operator investigating a missed notification cannot tell the last attempt worked
+    (independent review, 2026-12-04).
+    """
+    factory, _engine = db
+
+    async def boom(_row):
+        raise RuntimeError("first attempt failed")
+
+    async def ok(_row):
+        return ""
+
+    monkeypatch.setitem(outbox._HANDLERS, outbox.SCAN_COMPLETED_TOPIC, boom)
+    async with factory() as session:
+        await outbox.stage(session, outbox.SCAN_COMPLETED_TOPIC, {"scan_id": 9})
+        await session.commit()
+        await outbox.dispatch_outbox_once(session)
+
+    # Make the retry due now AND release the claim lease — a failed row is still inside
+    # `claimed_until` for 60s, and `claim_due` correctly refuses to hand it to a second
+    # dispatcher until that expires.
+    async with factory() as session:
+        row = (await session.execute(select(ScanOutbox))).scalars().one()
+        assert row.last_error and "first attempt failed" in row.last_error
+        row.next_attempt_at = None
+        row.claimed_until = None
+        await session.commit()
+
+    monkeypatch.setitem(outbox._HANDLERS, outbox.SCAN_COMPLETED_TOPIC, ok)
+    async with factory() as session:
+        await outbox.dispatch_outbox_once(session)
+        row = (await session.execute(select(ScanOutbox))).scalars().one()
+
+    assert row.dispatched_at is not None
+    assert row.last_error is None, (
+        f"a delivered row still carries a stale failure: {row.last_error!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_superuser_is_accepted_as_cross_tenant(monkeypatch):
+    """`rolbypassrls` is FALSE for a superuser created by initdb, but superusers bypass RLS.
+
+    Checking only the attribute refused a valid deployment and told the operator to grant
+    something it did not need. The query now asks `rolsuper OR rolbypassrls`.
+    """
+    import app.db.session as db_session
+
+    from app.tenants import assert_worker_can_cross_tenants
+
+    monkeypatch.setattr(settings, "tenant_mode", True)
+    monkeypatch.setattr(db_session, "engine", _Engine())
+    await assert_worker_can_cross_tenants(_RoleSession(True))
+
+
 # --- the router is actually wired to the scoped paths -----------------------------
 
 def test_the_read_endpoints_take_the_tenant_dependency():
@@ -510,3 +621,42 @@ async def test_a_spent_quota_does_not_block_reads(db, monkeypatch):
         await tenant_context(raw)
     assert refusal.value.status_code == 429, "a spent quota must still refuse NEW scans"
 
+
+
+@pytest.mark.asyncio
+async def test_a_retried_completion_drops_findings_the_new_result_lost(db):
+    """The JSON blob and `scan_findings` must not disagree after a re-run.
+
+    `complete_scan` replaced `findings_json` but only INSERTED normalized rows, so a
+    re-run that produced fewer findings (a URL scan re-cloning a moved branch) left stale
+    rows beside the new blob — while the caller's comment claimed the two
+    representations "can never disagree" (independent review, 2026-12-04).
+    """
+    from app.db.models import ScanFinding
+
+    factory, _engine = db
+    scan_id = await store.create_scan("url", "https://example.test/repo")
+    base = {
+        "fingerprint": "f", "rule_id": "SQG011", "category": "api_usage",
+        "confidence": "CERTAIN", "tier": "PROVEN", "line_start": 1,
+    }
+    first = _result()
+    first["findings"] = [
+        {**base, "occurrence_id": "aaa", "file_path": "a.py"},
+        {**base, "occurrence_id": "bbb", "file_path": "b.py"},
+    ]
+    await store.complete_scan(scan_id, first)
+
+    second = _result()
+    second["findings"] = [{**base, "occurrence_id": "aaa", "file_path": "a.py"}]
+    await store.complete_scan(scan_id, second)
+
+    async with factory() as session:
+        rows = (
+            await session.execute(
+                select(ScanFinding).where(ScanFinding.scan_id == scan_id)
+            )
+        ).scalars().all()
+    assert {row.occurrence_id for row in rows} == {"aaa"}, (
+        f"stale normalized findings survived a re-run: {[r.occurrence_id for r in rows]}"
+    )

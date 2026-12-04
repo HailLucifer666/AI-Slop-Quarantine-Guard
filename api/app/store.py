@@ -10,10 +10,10 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 
 from app.analyzers.base import RULE_VERSION
-from app.coverage import is_coverage_conclusive, normalize_stored_analytics
+from app.coverage import CAPABILITIES, is_coverage_conclusive, normalize_stored_analytics
 from app.db.models import (
     AppSettings,
     AuditLog,
@@ -26,9 +26,12 @@ from app.outbox import SCAN_COMPLETED_TOPIC, stage
 from app.tenants import set_session_tenant
 
 # Settings validation contract, shared with settings_router.
-# SQG008 is absent on purpose: it is specified (AI-scratchpad detection) but not built,
-# so accepting it in blocked_rules would let a user configure a check that never runs.
-RULE_IDS = {"SQG001", "SQG002", "SQG003", "SQG004", "SQG005", "SQG006", "SQG007", "SQG009"}
+# DERIVED from `coverage.CAPABILITIES`, not hand-kept: the literal list that used to
+# live here named the eight rules that existed when it was written, so SQG010-SQG014
+# were rejected with "must be a subset of SQG001..SQG007" and a user could not
+# pre-configure them (independent review, 2026-12-04). SQG008 is absent from
+# CAPABILITIES on purpose (specified, not built), so it stays absent here too.
+RULE_IDS = frozenset(CAPABILITIES)
 RETENTION_CHOICES = {30, 90, 365}
 # Stamped onto every completed scan so a stored result records which revision of the
 # rule set produced it. Imported from analyzers.base so the two can never drift — the
@@ -347,7 +350,11 @@ async def _persist_scan_findings(session, scan_id: int, tenant_id, findings) -> 
     """Upsert one row per finding. Idempotent on (scan_id, occurrence_id).
 
     A re-run of ``complete_scan`` (a retried job) must not duplicate rows, so an
-    existing occurrence is skipped rather than inserted again.
+    existing occurrence is skipped rather than inserted again. Rows that the NEW result
+    no longer contains are deleted in the same transaction: skipping alone left a stale
+    row beside a replaced JSON blob — a URL scan re-cloning a moved branch produces a
+    different finding set — so the two representations COULD disagree, contrary to what
+    this function's caller claims (independent review, 2026-12-04).
     """
     from app.db.models import ScanFinding
 
@@ -360,11 +367,15 @@ async def _persist_scan_findings(session, scan_id: int, tenant_id, findings) -> 
             )
         ).scalars()
     )
+    kept: set = set()
     for finding in findings:
         if not isinstance(finding, dict):
             continue
         occurrence = str(finding.get("occurrence_id") or finding.get("fingerprint") or "")
-        if not occurrence or occurrence in existing:
+        if not occurrence:
+            continue
+        kept.add(occurrence[:32])
+        if occurrence in existing:
             continue
         session.add(ScanFinding(
             scan_id=scan_id,
@@ -380,11 +391,28 @@ async def _persist_scan_findings(session, scan_id: int, tenant_id, findings) -> 
             line_start=int(finding.get("line_start") or 1),
         ))
         existing.add(occurrence)
+    stale = existing - kept
+    if stale:
+        await session.execute(
+            delete(ScanFinding).where(
+                ScanFinding.scan_id == scan_id,
+                ScanFinding.occurrence_id.in_(sorted(stale)),
+            )
+        )
 
 
-async def fail_scan(scan_id: int, reason: str) -> None:
-    """Mark a scan failed with a human-readable reason (never a silent drop)."""
+async def fail_scan(scan_id: int, reason: str, tenant_id: Optional[int] = None) -> None:
+    """Mark a scan failed with a human-readable reason (never a silent drop).
+
+    ``tenant_id`` matters on PostgreSQL: without the GUC the fail-closed policy hides
+    the row, `session.get` returns None, and this function logs "failure reason
+    dropped" while the caller tells the user the scan WAS recorded as failed. The row
+    then stays "queued" forever. A caller that knows the tenant must pass it
+    (independent review, 2026-12-04).
+    """
     async with async_session() as session:
+        if tenant_id is not None:
+            await set_session_tenant(session, tenant_id)
         scan = await session.get(Scan, scan_id)
         if scan is None:
             logger.warning("fail_scan: scan_id=%s not found, failure reason dropped: %s", scan_id, reason[:200])

@@ -679,6 +679,13 @@ def test_corpus_replay_fails_on_a_mismatch_and_honours_rule_filter(monkeypatch, 
     assert cli.main(["corpus", "replay"]) == cli.EXIT_POLICY
     capsys.readouterr()
 
-    # --rule narrows the REPORT. A different rule's run is still a clean run.
-    assert cli.main(["corpus", "replay", "--rule", "SQG012"]) == cli.EXIT_CLEAN
+    # --rule narrows what is PRINTED, never what is ENFORCED. A developer iterating with
+    # `--rule SQG012` must not get a clean exit while an SQG011 decision is missing: the
+    # docstring promises exactly that, and the code used to contradict it (independent
+    # review, 2026-12-04).
+    assert cli.main(["corpus", "replay", "--rule", "SQG012"]) == cli.EXIT_POLICY
+    filtered = capsys.readouterr().out
+    assert "SQG011" not in filtered.split("MISMATCHES")[-1], (
+        "the filter must apply to the printed report"
+    )
     assert cli.main(["corpus", "replay", "--rule", "SQG999"]) == cli.EXIT_OPERATIONAL

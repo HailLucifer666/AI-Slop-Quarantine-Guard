@@ -93,3 +93,36 @@ def test_upgrade_is_idempotent_when_already_at_head(tmp_path):
 def test_the_revision_chain_is_readable(command):
     result = _run_alembic("sqlite+aiosqlite:///:memory:", command)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_every_startup_added_column_is_also_in_a_revision():
+    """The two column lists must name the same set, or one is silently incomplete.
+
+    `db/session.py::_ADDED_COLUMNS` adds these at process start for pre-Alembic
+    databases, and `alembic/versions/0004_legacy_columns.py` is supposed to be the same
+    list for deployments that manage their schema. Both docstrings and DATA_MODEL claim
+    they agree; nothing asserted it. Append a column to the startup list and an
+    Alembic-managed Postgres never gets it — the "no such column" failure 0004 exists to
+    remove (independent review, 2026-12-04). `tenant_id` is excluded because 0003 owns it.
+    """
+    import importlib.util
+
+    from app.db.session import _ADDED_COLUMNS
+
+    path = (
+        Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0004_legacy_columns.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0004", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    in_revision = {name for name, _type in module.LEGACY_SCAN_COLUMNS}
+    at_startup = {
+        name for table, name, _coltype in _ADDED_COLUMNS if table == "scans"
+    } - {"tenant_id"}
+    assert at_startup == in_revision, (
+        "startup list and revision 0004 disagree; missing from the revision: "
+        f"{sorted(at_startup - in_revision)}; only in the revision: "
+        f"{sorted(in_revision - at_startup)}"
+    )

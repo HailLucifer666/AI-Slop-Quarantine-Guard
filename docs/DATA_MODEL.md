@@ -25,8 +25,22 @@
 >
 > Row-level security is PostgreSQL-only and fail-closed; `app.posture` reads the catalog
 > and reports `supported: false` on SQLite rather than implying protection. The
-> application must set the tenant per transaction (`app.tenants.set_session_tenant`),
-> which every tenant-scoped read does.
+> application must set the tenant per transaction (`app.tenants.set_session_tenant`), and
+> every tenant-scoped READ and tenant-scoped INSERT does.
+>
+> **Two paths are deliberately NOT tenant-scoped, and both need a role that can see
+> across tenants:** the worker (`complete_scan` reads a row to learn its tenant;
+> `claim_due` scans every tenant's outbox) and the API's stale-scan reconciler. On
+> PostgreSQL in tenant mode the worker REFUSES to start without `BYPASSRLS` or
+> superuser. The API reconciler cannot see across tenants and currently logs nothing —
+> so a scan whose worker died after startup stays "running" until the worker restarts.
+> `app.posture.rls_posture` (also at `/api/health/posture`) is the authority on whether
+> the policies are actually enforced; a dialect check is not the same question.
+>
+> **Known gap: `finding_dismissals` and `audit_log` carry no `tenant_id`.** Their routers
+> authenticate with the single global API key, not a tenant key, so a tenant cannot reach
+> them — but an operator holding that key can dismiss against, and read the audit trail
+> of, any tenant's scan. Scoping them needs a migration and is not done.
 
 > **The sections below are the ORIGINAL design draft** (PostgreSQL 14+, Supabase, the
 > `installations`/`analyses`/`findings` shape). They are kept because they document the
@@ -350,8 +364,12 @@ and the migration can never disagree about which database is live).
 
 Run `alembic upgrade head` on deploy. `alembic downgrade base` is exercised by
 `tests/test_migrations.py` on every suite run, because a revision with no working reverse
-is a trap for the next operator. `0004`'s downgrade is schema-only: on a deployment that
-still runs `init_db`, the startup list re-adds those columns on the next process start.
+is a trap for the next operator — with one deliberate exception, stated where it lives:
+`0004`'s `downgrade` is a NO-OP. Its columns are created by `0001` from the current model
+metadata, so the upgrade adds nothing on a fresh database and a reverse that dropped
+"every legacy column that exists" would delete data this revision never created
+(`alembic downgrade -1` silently destroyed the JSON blobs and provenance columns for
+every scan). The columns belong to `0001`'s snapshot.
 
 ---
 

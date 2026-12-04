@@ -64,18 +64,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop the columns this revision added.
+    """A documented NO-OP, because this revision added nothing on a fresh database.
 
-    Schema-only, and stated plainly: on a deployment that still runs `init_db`, the
-    startup list re-adds every one of these on the next process start, so this
-    downgrade is meaningful only where Alembic is the sole schema manager. It is
-    provided because a revision without a reverse is a trap for the next operator.
+    0001 builds `scans` from the CURRENT model metadata, so every one of these ten
+    columns already exists there and `upgrade()` is a no-op. A reverse that dropped
+    "every legacy column that exists" would therefore delete columns THIS revision never
+    created — on `alembic downgrade -1` it silently destroyed `coverage_json`,
+    `groups_json`, `resolved_sha`, `content_hash`, `file_count`, `ingested_at`,
+    `engine_versions_json`, `suppressed_json` and the heartbeat/progress state for every
+    existing scan, and a re-upgrade restored them EMPTY. The only test exercised
+    `downgrade base`, which drops the table anyway, so the loss was invisible
+    (independent review, 2026-12-04).
+
+    Refusing to guess is the honest answer: the columns belong to 0001's snapshot, and a
+    schema rollback that would lose scan data is not a rollback an operator can undo.
     """
-    inspector = sa.inspect(op.get_bind())
-    existing = {column["name"] for column in inspector.get_columns("scans")}
-    present = [name for name, _ in LEGACY_SCAN_COLUMNS if name in existing]
-    if not present:
-        return
-    with op.batch_alter_table("scans") as batch:
-        for name in present:
-            batch.drop_column(name)
+    return None

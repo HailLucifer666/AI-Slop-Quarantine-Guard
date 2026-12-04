@@ -82,18 +82,27 @@ def _tenant_id(tenant) -> Optional[int]:
     return tenant["tenant_id"] if isinstance(tenant, dict) else None
 
 
-async def _enqueue_or_fail(scan_id: int, source: str, ref: str) -> None:
+async def _enqueue_or_fail(
+    scan_id: int, source: str, ref: str, tenant_id: Optional[int] = None
+) -> None:
     """Enqueue a created scan, or mark it failed so it can't linger as a phantom.
 
     The row must be committed first — ``enqueue_scan`` needs the DB-assigned id — so a
     Redis outage would otherwise leave a row at "queued" that no worker will ever see
     and nothing will ever fail. That phantom then sits at the top of the scans list
     while the dashboard keeps showing the last *completed* scan as the current result.
+
+    ``tenant_id`` is threaded into ``fail_scan`` because on PostgreSQL half of that
+    promise is otherwise dead: without the GUC the fail-closed policy hides the row, the
+    update is dropped, and this endpoint still answers 503 "the scan was recorded as
+    failed" — a lie about what it just did.
     """
     try:
         await enqueue_scan(scan_id, source, ref)
     except Exception as exc:  # noqa: BLE001 — any queue failure, not just Redis errors
-        await fail_scan(scan_id, f"could not be queued for scanning: {exc}")
+        await fail_scan(
+            scan_id, f"could not be queued for scanning: {exc}", tenant_id=tenant_id
+        )
         raise HTTPException(
             status_code=503,
             detail="scan queue is unavailable; the scan was recorded as failed, please retry",
@@ -109,7 +118,7 @@ async def _start_url_scan(body: dict, tenant=None) -> dict:
     except IngestError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     scan_id = await create_scan("url", url, _tenant_id(tenant))
-    await _enqueue_or_fail(scan_id, "url", url)
+    await _enqueue_or_fail(scan_id, "url", url, _tenant_id(tenant))
     return {"scan_id": scan_id}
 
 
@@ -120,7 +129,7 @@ async def _start_local_scan(body: dict, tenant=None) -> dict:
     if not path or not os.path.isdir(path):
         raise HTTPException(status_code=400, detail="path must be an existing directory")
     scan_id = await create_scan("local", path, _tenant_id(tenant))
-    await _enqueue_or_fail(scan_id, "local", path)
+    await _enqueue_or_fail(scan_id, "local", path, _tenant_id(tenant))
     return {"scan_id": scan_id}
 
 
@@ -191,7 +200,7 @@ async def _start_zip_scan(request: Request, tenant=None) -> dict:
         filename = getattr(upload, "filename", None) or "upload.zip"
         scan_id = await create_scan("zip", filename, _tenant_id(tenant))
         # Marks the row failed on a queue outage, so it can't linger as a phantom.
-        await _enqueue_or_fail(scan_id, "zip", tmp_path)
+        await _enqueue_or_fail(scan_id, "zip", tmp_path, _tenant_id(tenant))
     except Exception:
         # Don't leak the spooled upload if the read, DB insert or Redis enqueue fails.
         os.unlink(tmp_path)

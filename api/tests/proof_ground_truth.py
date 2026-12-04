@@ -51,8 +51,13 @@ class DecisionExpectation:
         rule_id: the rule that must make this decision.
         file: the fixture-relative path the decision is about (POSIX separators).
         anchor: a substring of the finding's MESSAGE or WITNESS that identifies this
-            decision. Chosen from the fact, never from the rule's wording at large: a
-            finding that moves to a different fact no longer matches.
+            decision. Prefer text that carries the FACT — the callee, the package name,
+            the observed sentence — over the rule's own framing, because a generic
+            fragment ("use of eval()") would still match a finding about a different
+            sink in the same file. Where the message deliberately redacts the fact
+            (SQG002 prints `[REDACTED]`), `(rule_id, file, anchor)` is the closest
+            identity available and the anchor is the redaction label; that limit is
+            stated rather than hidden.
         input_class: the calibration stratum this decision belongs to. Declared here
             because most rules do not classify their own inputs yet; when a rule DOES
             declare one (SQG011, SQG012, SQG013, SQG014 do), the finding's own
@@ -197,14 +202,14 @@ EXPECTATIONS: List[Expectation] = [
             DecisionExpectation(
                 rule_id="SQG006",
                 file="runner.py",
-                anchor="use of eval()",
+                anchor="eval(user_input)",
                 input_class="python_eval",
                 tier="HEURISTIC",
             ),
             DecisionExpectation(
                 rule_id="SQG006",
                 file="runner.py",
-                anchor="subprocess with shell=True",
+                anchor="subprocess.run(user_input",
                 input_class="python_shell_true",
                 tier="HEURISTIC",
             ),
@@ -246,7 +251,7 @@ EXPECTATIONS: List[Expectation] = [
             DecisionExpectation(
                 rule_id="SQG007",
                 file="requirements.txt",
-                anchor="near look-alike",
+                anchor="reqests",
                 input_class="typosquat",
                 tier="HEURISTIC",
             ),

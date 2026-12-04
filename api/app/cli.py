@@ -83,7 +83,7 @@ from app.coverage import (
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
 from app.eval.corpus import CorpusUnavailable, score_corpus
-from app.eval.scoreboard import DecisionReport, load_baseline, regressions
+from app.eval.scoreboard import DecisionReport, Scoreboard, load_baseline, regressions
 from app.gate import BLOCKING_PROFILES, GateInput, PolicyProfile, Verdict, decide
 from app.github_client import PR_FETCH_MAX_BYTES, PR_FETCH_MAX_FILES, _ancestor_manifest_paths
 from app.grouping import group_findings, summarize_groups
@@ -880,6 +880,12 @@ def cmd_corpus_replay(args) -> int:
     except CorpusUnavailable as exc:
         raise _Operational(str(exc)) from exc
 
+    # The exit code is computed from the UNFILTERED report. `--rule` narrows what is
+    # PRINTED; it must not narrow what is enforced, or a developer iterating with
+    # `--rule SQG012` gets a clean exit while an SQG011 decision is missing — the
+    # docstring above promises exactly that and the code used to contradict it
+    # (independent review, 2026-12-04).
+    overall_ok = report.ok
     wanted = {rule.upper() for rule in args.rule}
     if wanted:
         unknown = sorted(wanted - set(CAPABILITIES))
@@ -887,20 +893,23 @@ def cmd_corpus_replay(args) -> int:
             raise _Operational(
                 f"unknown rule id(s): {', '.join(unknown)}; known: {', '.join(sorted(CAPABILITIES))}"
             )
+        filtered_board = Scoreboard()
+        filtered_board.strata = {
+            key: value for key, value in report.board.strata.items() if key[0] in wanted
+        }
         report = DecisionReport(
-            board=report.board,
+            board=filtered_board,
             mismatches=[m for m in report.mismatches if m.rule_id in wanted],
         )
 
     if args.json:
         print(json.dumps({
-            "ok": report.ok,
+            "ok": overall_ok,
             "unit": "decision",
             "strata": [
                 s.to_dict()
                 for s in sorted(report.board.strata.values(),
                                 key=lambda s: (s.rule_id, s.input_class))
-                if not wanted or s.rule_id in wanted
             ],
             "mismatches": [
                 {"fixture": m.fixture, "kind": m.kind, "rule_id": m.rule_id,
@@ -919,7 +928,7 @@ def cmd_corpus_replay(args) -> int:
     else:
         print(report.render())
 
-    return EXIT_CLEAN if report.ok else EXIT_POLICY
+    return EXIT_CLEAN if overall_ok else EXIT_POLICY
 
 
 # --- rendering ----------------------------------------------------------------------
