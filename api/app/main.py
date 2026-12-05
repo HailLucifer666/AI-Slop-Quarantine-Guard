@@ -134,9 +134,10 @@ async def healthz():
 async def github_webhook(request: Request):
     """GitHub webhook handler.
 
-    HMAC-SHA256 verify (raw body) → dedupe by X-GitHub-Delivery → enqueue → 202.
-    No analysis happens here — that's the worker's job (Phase 2). The point is
-    to ACK in well under 10s so GitHub never times out and retries.
+    HMAC-SHA256 verify (raw body) → claim+enqueue in one atomic Redis write → 202.
+    No analysis happens here — that's the worker's job (Phase 2). The point is to ACK
+    well inside GitHub's 10s ceiling, because GitHub records a slow or non-2xx response
+    and does not retry it — recovery is an explicit redelivery (DEPLOYMENT §15).
     """
     raw_body = await _read_body_capped(request, MAX_WEBHOOK_BYTES)
     signature = request.headers.get("X-Hub-Signature-256", "")

@@ -317,7 +317,7 @@ Full schema in `DATA_MODEL.md`. Key tables:
 
 | Table | Purpose |
 |-------|---------|
-| `webhook_deliveries` | Dedupe table. PK = `delivery_guid` (`X-GitHub-Delivery`). Written atomically before enqueue. |
+| `webhook_deliveries` | Unused table (the model exists, nothing writes it). Webhook dedupe lives in Redis — `slopguard:delivery:<guid>`, 24h TTL, written in the same atomic operation as the queue push. |
 | `analyses` | One row per PR analysis. Columns include: `repo`, `pr_number`, `head_sha`, `trust_status`, `started_at`, `completed_at`. Idempotent on `(repo, pr_number, head_sha)`. |
 | `findings` | One row per Finding. Foreign key to `analyses`. Append-only; never updated. |
 | `audit_log` | Config changes, bypass approvals, re-runs. Append-only. |

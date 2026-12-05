@@ -310,7 +310,9 @@ async def test_repeated_delivery_claims_once_and_queues_one_job(live_redis):
         "payload": {"action": "opened"},
     }
     ttl = await live_redis.ttl(f"{queue.DEDUPE_KEY_PREFIX}guid-repeat")
-    assert 0 < ttl <= queue.DEDUPE_TTL_SECONDS
+    # The literal 24h window is the property DEPLOYMENT §15's recovery instruction
+    # depends on, so pin the value, not just the constant reference.
+    assert 86390 < ttl <= 86400
 
 
 @requires_redis

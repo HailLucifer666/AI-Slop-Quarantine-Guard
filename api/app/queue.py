@@ -119,8 +119,11 @@ async def claim_and_queue_delivery(delivery_guid: str, event: str, payload: dict
     Returns True when this call accepted the delivery — the dedupe key was taken
     *and* the job was pushed — and False when the GUID was already accepted (GitHub
     redelivering a request whose 202 it never received). Raises when Redis cannot be
-    reached or the push fails; nothing is left claimed in either case, so the retry
-    is processed instead of being deduped away.
+    reached or the push fails; nothing is left claimed in either case, so the
+    redelivery is processed instead of being deduped away.
+
+    Requires a single-node or non-sharded Redis: the script touches two keys, so a
+    clustered instance would reject it with CROSSSLOT.
 
     Payload shape and the 24h dedupe expiry are unchanged from the two-step path.
     """

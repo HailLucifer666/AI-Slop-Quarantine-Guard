@@ -31,9 +31,11 @@ def _sign(body: bytes) -> str:
 def client(monkeypatch):
     """TestClient with a fixed secret and a fake atomic claim+enqueue.
 
-    Patching only `claim_and_queue_delivery` is deliberate: if the handler ever
-    goes back to the two-step already_seen/enqueue path, nothing here intercepts
-    it, the request reaches a real Redis or raises, and these tests fail.
+    Patching only `claim_and_queue_delivery` is deliberate: if the handler ever goes
+    back to a two-step claim/enqueue path, nothing here intercepts it. `get_redis` is
+    also poisoned so that regression fails loudly — since CI runs a real Redis, an
+    un-intercepted call would otherwise quietly enqueue test junk into DB 0 and still
+    return 2xx.
     """
     monkeypatch.setattr(settings, "github_webhook_secret", SECRET)
 
@@ -47,7 +49,14 @@ def client(monkeypatch):
         enqueued.append({"delivery_guid": guid, "event": event, "payload": payload})
         return True
 
+    def no_direct_redis():
+        raise AssertionError(
+            "the handler reached Redis outside claim_and_queue_delivery — the atomic "
+            "write was bypassed"
+        )
+
     monkeypatch.setattr(main, "claim_and_queue_delivery", fake_claim)
+    monkeypatch.setattr(queue, "get_redis", no_direct_redis)
 
     c = TestClient(main.app)
     c.enqueued = enqueued  # expose for assertions
@@ -149,13 +158,14 @@ def test_malformed_json_body_400_not_500(client):
     assert client.enqueued == []
 
 
-def test_an_enqueue_failure_consumes_nothing(client, monkeypatch):
-    """A sender that never got a 2xx may redeliver the same delivery.
+def test_an_unexpected_failure_is_not_reported_as_accepted(client, monkeypatch):
+    """An exception the handler does not map must surface, not become a 2xx.
 
-    The old path claimed the dedupe key first, then queued; a failure in between
-    had to be undone by the same process. Now the claim and the push are one write:
-    a failure means nothing was accepted, so the redelivery takes the normal path
-    instead of being answered "duplicate" for a job that exists nowhere.
+    The fake raises before claiming anything because `claim_and_queue_delivery` *is*
+    the write — there is no separate claim to observe at this level. The case where
+    the write half-succeeds (claim written, job not) is pinned by
+    test_queue.py::test_a_failed_enqueue_rolls_the_claim_back, which fails whenever
+    the claim and the push are two writes and the process never reaches its cleanup.
     """
     body = json.dumps({"action": "opened"}).encode()
 
@@ -165,9 +175,8 @@ def test_an_enqueue_failure_consumes_nothing(client, monkeypatch):
     monkeypatch.setattr(main, "claim_and_queue_delivery", failing_claim)
     with pytest.raises(RuntimeError):
         _post(client, body, guid="guid-retry")
-    assert "guid-retry" not in client.claimed  # nothing was accepted
 
-    # The sender redelivers the same delivery; it must be processed, not deduped away.
+    # The sender redelivers; it must be processed, not deduped away.
     monkeypatch.setattr(main, "claim_and_queue_delivery", client.claim)
     resp = _post(client, body, guid="guid-retry")
     assert resp.status_code == 202
@@ -302,6 +311,7 @@ def live_stack(monkeypatch):
     monkeypatch.setattr(settings, "github_webhook_secret", SECRET)
     monkeypatch.setattr(settings, "redis_url", url)
 
+    previous_client = queue._redis
     inspector = redis.Redis(host=host, port=port, db=15, decode_responses=True)
     inspector.flushdb()
     client = TestClient(main.app)
@@ -312,23 +322,30 @@ def live_stack(monkeypatch):
             self.url = url
 
         def post(self, body: bytes, guid: str):
+            # Each TestClient request runs in its own event loop unless the client is
+            # used as a context manager; a cached client would be bound to the previous,
+            # now-closed loop.
             queue._redis = None
             return _post(client, body, guid=guid)
 
     try:
         yield _Stack()
     finally:
+        # Drop the client the last request created inside its now-dead loop; leaving it
+        # set would hand a closed-loop connection pool to the next test.
+        queue._redis = previous_client
         inspector.flushdb()
         inspector.close()
 
 
 @requires_redis
-def test_a_lost_202_is_a_duplicate_and_the_job_stays_queued(live_stack):
-    """A response the sender never received: it redelivers the same delivery.
+def test_a_redelivery_after_acceptance_is_a_duplicate_and_queues_nothing_new(live_stack):
+    """An accepted delivery that is sent again must not queue a second job.
 
-    The retry must be answered 200 duplicate *and* the job from the first request
-    must still be in the queue exactly once. The old claim-without-job state fails
-    this: the retry is deduped and llen is 0.
+    This pins the contract, not the crash window: it passes on the old two-step code
+    too. The claim-without-job state — the reason for the atomic write — is pinned by
+    test_queue.py::test_a_failed_enqueue_rolls_the_claim_back, which fails whenever
+    the claim and the push are two writes and the process never reaches its cleanup.
     """
     body = json.dumps({"action": "opened", "number": 7}).encode()
 
@@ -345,8 +362,8 @@ def test_a_lost_202_is_a_duplicate_and_the_job_stays_queued(live_stack):
 def test_redis_down_before_acceptance_leaves_the_delivery_redeliverable(live_stack, monkeypatch):
     """No Redis, no acceptance: 503 and nothing recorded.
 
-    The same delivery arriving after Redis returns is accepted and queued once —
-    GitHub's normal retry behaviour is the recovery path.
+    The same delivery arriving after Redis returns is accepted and queued once. The
+    recovery path is an explicit redelivery — GitHub does not retry by itself.
     """
     body = json.dumps({"action": "opened"}).encode()
 

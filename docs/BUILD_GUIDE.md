@@ -193,12 +193,11 @@ Speed matters here. GitHub expects a response within a few seconds. All heavy wo
 
 1. Build `POST /webhooks/github` endpoint
 2. Implement HMAC-SHA256 signature verification on the raw request body (constant-time comparison)
-3. Check the `X-GitHub-Delivery` header against Redis (fast dedupe) and Postgres (durable dedupe) — reject duplicates silently with 202
-4. Enqueue job to Redis (arq)
-5. Return 202 immediately
-6. Add `GET /healthz` endpoint (returns `{"status": "ok"}`)
-7. Add `structlog` JSON logging with `correlation_id` = the `X-GitHub-Delivery` value on every log line
-8. Wire the GitHub App webhook URL to the running server:
+3. Claim the `X-GitHub-Delivery` GUID and enqueue the job in **one atomic Redis operation** (a Lua `EVAL`) — a duplicate answers `200`, and a failed push rolls the claim back so a redelivery is accepted
+4. Return 202 immediately for a new delivery, 200 for a duplicate
+5. Add `GET /healthz` endpoint (returns `{"status": "ok"}`)
+6. Add `structlog` JSON logging with `correlation_id` = the `X-GitHub-Delivery` value on every log line
+7. Wire the GitHub App webhook URL to the running server:
    - Use `ngrok` or `cloudflared tunnel` locally to get a public URL for your laptop
    - Paste it into: **GitHub App → Webhook URL**
 
@@ -207,7 +206,7 @@ Speed matters here. GitHub expects a response within a few seconds. All heavy wo
 - [ ] Open a PR on the test repo → server logs show the delivery ID within 1 second
 - [ ] Server responds 202 in under 1 second
 - [ ] Job appears in Redis queue
-- [ ] Row appears in `webhook_deliveries` table in Postgres
+- [ ] `redis-cli LLEN slopguard:webhook_queue` → 1 after one delivery, still 1 after the same delivery is sent again
 - [ ] Redeliver the same webhook from GitHub App settings → second delivery is answered `200 {"status":"duplicate"}` and not re-queued
 - [ ] Send a request with a wrong signature → server returns 401
 - [ ] `GET /healthz` returns 200 `{"status":"ok"}`
@@ -349,7 +348,7 @@ Until now, the database used for local development is SQLite (a simple file). Th
 
 1. Switch `DATABASE_URL` to the Supabase connection string (in `.env`)
 2. Run Alembic migrations to create the full schema:
-   - `webhook_deliveries` (PK = delivery GUID, deduplication)
+   - `webhook_deliveries` (created by the baseline; unused — webhook dedupe lives in Redis)
    - `analyses` (one per PR analysis, idempotent on `repo + pr_number + head_sha`)
    - `findings` (append-only, never updated)
    - `audit_log` (config changes, bypass approvals)
@@ -366,7 +365,7 @@ $ alembic upgrade head
 ### ✅ Verify Phase 5
 
 - [ ] Analysis history queryable in Supabase table editor
-- [ ] Redelivering the same webhook → deduplicated at DB level, no duplicate analysis row
+- [ ] Redelivering the same webhook within the dedupe window → answered `200`, not re-queued, no duplicate analysis row
 - [ ] Re-pushing to an open PR → new analysis row created (different `head_sha`), old row preserved
 - [ ] No analysis lost between the local SQLite phase and Supabase
 

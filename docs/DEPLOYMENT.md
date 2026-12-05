@@ -445,8 +445,8 @@ Monthly estimate (free tier):
 
 ## 15. Webhook Delivery Recovery
 
-Every status code the webhook returns has one recovery action, and only one of them
-needs an operator.
+Every acceptance outcome has one recovery action, and only one of them needs an
+operator.
 
 | Response | What it means | What to do |
 |---|---|---|
@@ -463,6 +463,11 @@ REST API (`POST /app/hook/deliveries/{delivery_id}/attempts`).
 Redelivery is always safe. It reuses the same `X-GitHub-Delivery` GUID, so if the
 original was accepted the redelivery answers `200 duplicate` and queues nothing twice;
 if it was never accepted, it is accepted now.
+
+**Topology requirement:** the claim and the queue push are one Lua script over two
+keys, so Redis must be single-node or non-sharded. A Redis Cluster instance rejects
+the script with `CROSSSLOT`; moving to one would need both keys hash-tagged to the
+same slot, with the queue drained across the rename.
 
 One case does need the dedupe key removed first: a delivery that got a `202` but whose
 job never completed. The key (`slopguard:delivery:<guid>`, 24h TTL) outlives the job,
