@@ -348,7 +348,7 @@ Until now, the database used for local development is SQLite (a simple file). Th
 
 1. Switch `DATABASE_URL` to the Supabase connection string (in `.env`)
 2. Run Alembic migrations to create the full schema:
-   - `webhook_deliveries` (created by the baseline; unused — webhook dedupe lives in Redis)
+   - `webhook_deliveries` (created by `init_db()`'s `create_all`; unused — webhook dedupe lives in Redis)
    - `analyses` (one per PR analysis, idempotent on `repo + pr_number + head_sha`)
    - `findings` (append-only, never updated)
    - `audit_log` (config changes, bypass approvals)
