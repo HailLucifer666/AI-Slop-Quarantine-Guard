@@ -126,3 +126,63 @@ def test_every_startup_added_column_is_also_in_a_revision():
         f"{sorted(at_startup - in_revision)}; only in the revision: "
         f"{sorted(in_revision - at_startup)}"
     )
+
+
+def test_every_added_column_names_a_real_model_column():
+    """A typo in `_ADDED_COLUMNS` fails INVISIBLY.
+
+    The ALTER raises, the per-column savepoint swallows it, and the column simply never
+    appears — so the list can look maintained while a database stays broken. Every entry
+    must name a real table and column in the models.
+    """
+    from app.db.models import Base
+    from app.db.session import _ADDED_COLUMNS
+
+    for table, column, _coltype in _ADDED_COLUMNS:
+        assert table in Base.metadata.tables, f"no such table in models: {table}"
+        assert column in Base.metadata.tables[table].columns, (
+            f"no such column in models: {table}.{column}"
+        )
+
+
+def test_a_pre_alembic_database_gains_the_outbox_lease_column(tmp_path, monkeypatch):
+    """The exact failure observed on 2026-12-04, reproduced.
+
+    A database whose `scan_outbox` was created by an earlier build has the table without
+    `claimed_until`. `create_all` skips the table because it exists, so nothing added the
+    column, and the first dispatcher pass raised
+    `no such column: scan_outbox.claimed_until` on every loop iteration — the outbox
+    never drained. This builds that database and asserts `init_db` repairs it.
+    """
+    import asyncio
+    import sqlite3
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    import app.db.session as session_module
+
+    db_path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(db_path)
+    # The pre-0003 shape: the table exists, the lease column does not.
+    legacy.execute(
+        "CREATE TABLE scan_outbox ("
+        "id INTEGER PRIMARY KEY, tenant_id INTEGER, topic VARCHAR(64) NOT NULL, "
+        "payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+        "last_error TEXT, dispatched_at TIMESTAMP, next_attempt_at TIMESTAMP)"
+    )
+    legacy.commit()
+    legacy.close()
+
+    new_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setattr(session_module, "engine", new_engine)
+    try:
+        asyncio.run(session_module.init_db())
+    finally:
+        asyncio.run(new_engine.dispose())
+
+    columns = {
+        row[1] for row in sqlite3.connect(db_path).execute("PRAGMA table_info(scan_outbox)")
+    }
+    assert "claimed_until" in columns, (
+        "init_db did not add the outbox lease column to a pre-Alembic database"
+    )

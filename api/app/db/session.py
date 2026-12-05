@@ -107,6 +107,13 @@ _ADDED_COLUMNS = (
     # scan query with "no such column" — create_all does not ALTER an existing table,
     # and most deployments never run Alembic.
     ("scans", "tenant_id", "INTEGER"),
+    # The outbox lease. This column arrives WITH the scan_outbox table in migration
+    # 0003, but a database whose `scan_outbox` was created by an earlier build has the
+    # table without it — and nothing noticed, because until the dispatcher was wired
+    # into the worker loop nothing ever SELECTed `claimed_until`. The first real scan
+    # then failed every dispatcher pass with "no such column: scan_outbox.claimed_until"
+    # (measured 2026-12-04 on a dev database created before 0003).
+    ("scan_outbox", "claimed_until", "TIMESTAMP"),
 )
 
 
