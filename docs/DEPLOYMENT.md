@@ -443,6 +443,46 @@ Monthly estimate (free tier):
 
 ---
 
+## 15. Webhook Delivery Recovery
+
+Every acceptance outcome has one recovery action, and only one of them needs an
+operator.
+
+| Response | What it means | What to do |
+|---|---|---|
+| `202 {"status":"accepted"}` | the dedupe claim and the job were written together | nothing |
+| `200 {"status":"duplicate"}` | this `X-GitHub-Delivery` was already accepted | nothing — the job is queued or already handled |
+| `503` | Redis was unreachable; nothing was recorded | redeliver once Redis is back — GitHub will not do it for you |
+| `500` | the atomic write failed and the claim was rolled back | safe to redeliver; read the API log for the script error |
+
+**GitHub does not retry failed deliveries itself.** It records the non-2xx response in
+the app's delivery log and leaves recovery to the operator. Redeliver explicitly:
+GitHub App settings → **Advanced** → **Recent Deliveries** → **Redeliver**, or with the
+REST API (`POST /app/hook/deliveries/{delivery_id}/attempts`).
+
+Redelivery is always safe. It reuses the same `X-GitHub-Delivery` GUID, so if the
+original was accepted the redelivery answers `200 duplicate` and queues nothing twice;
+if it was never accepted, it is accepted now.
+
+**Topology requirement:** the claim and the queue push are one Lua script over two
+keys, so Redis must be single-node or non-sharded. A Redis Cluster instance rejects
+the script with `CROSSSLOT`; moving to one would need both keys hash-tagged to the
+same slot, with the queue drained across the rename.
+
+One case does need the dedupe key removed first: a delivery that got a `202` but whose
+job never completed. The key (`slopguard:delivery:<guid>`, 24h TTL) outlives the job,
+so a plain redelivery would be deduped. Confirm the analysis really is missing before
+deleting it — if the job is merely still in flight, deleting the key and redelivering
+runs the analysis twice.
+
+```bash
+redis-cli DEL "slopguard:delivery:<guid>"
+```
+
+Then redeliver from the GitHub App page.
+
+---
+
 ## Checklist: Ready for Live
 
 - [ ] All services running and healthy.

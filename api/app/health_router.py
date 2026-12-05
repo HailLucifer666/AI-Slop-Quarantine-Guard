@@ -5,15 +5,20 @@ the different question — "can this deployment actually finish a scan right now
 it exists because the previous answer required reading logs on two machines.
 
 Every field here maps to a real failure that produced apparently-stale results:
-- ``database.path``  — the API and worker each resolving a *different* sqlite file.
+- ``database.database_id`` — the API and worker each resolving a *different* sqlite
+                       file. A short hash of the resolved path distinguishes two
+                       databases without publishing the host's directory layout;
+                       the raw path used to be returned and is not any more.
 - ``redis``          — scans accepted but never queued.
 - ``worker``         — no consumer alive, so scans sit at "queued"/"running" while the
                        dashboard keeps rendering the last completed scan.
 
-Unknown is reported as unknown. A probe that cannot answer returns ``null`` with the
-error text, never a cheerful default.
+Unknown is reported as unknown. A probe that cannot answer returns ``null`` with a
+class name, never a cheerful default and never a driver message: this route is public.
 """
 
+import asyncio
+import hashlib
 import logging
 import time
 from datetime import datetime
@@ -39,9 +44,16 @@ WORKER_ALIVE_WINDOW_S = 60
 
 
 async def _database_status() -> dict:
+    # Public, unauthenticated route: report health, not the host's filesystem layout
+    # or a connection string. The dialect is enough to identify the backend.
     status: dict = {
-        "path": engine.url.database,
         "dialect": engine.dialect.name,
+        # A short fingerprint of the resolved file, not the path. Two processes
+        # pointed at different databases still get different ids - the split-sqlite
+        # failure this route exists to catch - with no directory layout published.
+        "database_id": hashlib.sha256(
+            str(engine.url.database or "").encode()
+        ).hexdigest()[:12],
         "reachable": False,
         "scans_row_count": None,
         "error": None,
@@ -52,7 +64,7 @@ async def _database_status() -> dict:
             status["scans_row_count"] = result.scalar_one()
         status["reachable"] = True
     except Exception as exc:  # noqa: BLE001 — report the failure, don't raise it
-        status["error"] = str(exc)[:300]
+        status["error"] = type(exc).__name__
     return status
 
 
@@ -66,7 +78,12 @@ async def _redis_status() -> dict:
         status["scan_queue_depth"] = await _await_result(client.llen(SCAN_QUEUE_KEY))
         status["reachable"] = True
     except Exception as exc:  # noqa: BLE001
-        status["error"] = str(exc)[:300]
+        # Same rule as the database probe above: this route is public, and a driver
+        # error quotes the connection string (host, port, sometimes credentials).
+        # The exception type still separates "refused" from "timed out"; the message
+        # goes to the log, where the redacting formatter owns it.
+        logger.warning("redis probe failed: %s", exc)
+        status["error"] = type(exc).__name__
     return status
 
 
@@ -80,7 +97,10 @@ async def _worker_status() -> dict:
     try:
         last: Optional[datetime] = await get_worker_heartbeat()
     except Exception as exc:  # noqa: BLE001
-        status["error"] = str(exc)[:300]
+        # Reading the heartbeat means reading the database; its errors quote the
+        # database path, which is exactly what the probe above stopped publishing.
+        logger.warning("worker heartbeat probe failed: %s", exc)
+        status["error"] = type(exc).__name__
         return status
     if last is None:
         # No worker has ever reported in against this database.
@@ -98,6 +118,9 @@ async def health():
     database = await _database_status()
     redis = await _redis_status()
     worker = await _worker_status()
+    # availability() shells out to every engine binary (up to 5 x 5s). Off the event
+    # loop, or one hung binary stalls every other request this process is serving.
+    engines = await asyncio.to_thread(availability)
 
     degraded = not (database["reachable"] and redis["reachable"] and worker["considered_alive"])
     return {
@@ -107,6 +130,6 @@ async def health():
         "worker": worker,
         "stale_scan_lease_seconds": STALE_LEASE_SECONDS,
         # Which external scanners this deployment can actually run, and what each
-        # missing one costs in coverage. Probed live rather than assumed.
-        "engines": availability(),
+        # missing one costs in coverage. Probed live (cached) rather than assumed.
+        "engines": engines,
     }

@@ -96,17 +96,42 @@ class EngineStatus:
     available: bool
     version: Optional[str] = None
     path: Optional[str] = None
+    # Full text for logs and diagnostics. Never published: it is OS text that names
+    # the path it could not execute, and /api/health returns this dict to anyone.
     error: Optional[str] = None
+    # What is published instead - "not_installed", "timeout", "OSError".
+    error_kind: Optional[str] = None
 
     def to_dict(self) -> dict:
+        # /api/health is public and unauthenticated. An absolute binary path names the
+        # host's layout and the account that installed it, so the document reports the
+        # executable's name - the part an operator acts on - and never the directory.
         return {
             "name": self.name,
             "available": self.available,
             "version": self.version,
-            "path": self.path,
-            "error": self.error,
+            "binary": binary_name(self.path),
+            "error": self.error_kind,
             "rules": list(ENGINES_BY_NAME[self.name].rules) if self.name in ENGINES_BY_NAME else [],
         }
+
+
+def binary_name(path: Optional[str]) -> Optional[str]:
+    """The executable's name, whatever shape the path has.
+
+    `os.path.basename` splits on the HOST's separator only. On Linux a Windows path
+    (`C:\\\\Users\\\\<name>\\\\AppData\\\\...\\\\semgrep.exe`) contains no `/`, so it came back
+    WHOLE and /api/health published the account and the directory — the exact leak this
+    redaction exists to prevent. It was invisible on Windows, where `ntpath` accepts both
+    separators, and CI found it on 2026-12-04: the health-route test passed on Windows and
+    failed on Linux, the only place the two separators differ.
+
+    Split on both, always: the published value must not be a path regardless of which OS
+    produced it.
+    """
+    if not path:
+        return None
+    return re.split(r"[\\/]", path.rstrip("\\/"))[-1] or None
 
 
 def _parse_version(banner: str) -> Optional[str]:
@@ -122,22 +147,37 @@ def probe(engine: Engine) -> EngineStatus:
     """
     path = shutil.which(engine.name)
     if path is None:
-        return EngineStatus(engine.name, False, error="not installed (not on PATH)")
+        return EngineStatus(
+            engine.name, False,
+            error="not installed (not on PATH)", error_kind="not_installed",
+        )
     try:
         proc = subprocess.run(
             [path, *engine.version_args],
             capture_output=True, text=True, timeout=PROBE_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
-        return EngineStatus(engine.name, False, path=path,
-                            error=f"did not respond to {' '.join(engine.version_args)}")
+        return EngineStatus(
+            engine.name, False, path=path,
+            error=f"did not respond to {' '.join(engine.version_args)}",
+            error_kind="timeout",
+        )
     except OSError as exc:
-        return EngineStatus(engine.name, False, path=path, error=str(exc)[:200])
+        # Keep the message for the log and for callers that need it; publish only the
+        # class, because the message is OS text naming the path it could not execute.
+        logger.warning("engine %s probe failed: %s", engine.name, exc)
+        return EngineStatus(
+            engine.name, False, path=path,
+            error=str(exc)[:200], error_kind=type(exc).__name__,
+        )
 
     banner = (proc.stdout or proc.returncode and proc.stderr or proc.stderr or "").strip()
     if proc.returncode != 0 and not banner:
-        return EngineStatus(engine.name, False, path=path,
-                            error=f"exited {proc.returncode} on a version check")
+        return EngineStatus(
+            engine.name, False, path=path,
+            error=f"exited {proc.returncode} on a version check",
+            error_kind=f"exit_{proc.returncode}",
+        )
     # Present and responding. An unparseable banner still means the binary is usable, so
     # report availability with an unknown version rather than pretending it is absent.
     return EngineStatus(engine.name, True, version=_parse_version(banner), path=path)
@@ -170,8 +210,13 @@ def availability() -> dict:
 
     Spelling out the consequence is the point: "semgrep: not installed" means nothing to
     a non-technical owner, while "Go, Java and SQL are not being inspected" is actionable.
+
+    Cached, because this route is public and unauthenticated: uncached, every request
+    spawned up to five blocking subprocesses. Callers must still keep it off the event
+    loop (the health route runs it in a worker thread) - the first call after the TTL
+    really does shell out.
     """
-    statuses = probe_all()
+    statuses = probe_all_cached()
     missing = [name for name, status in statuses.items() if not status.available]
     return {
         "engines": {name: status.to_dict() for name, status in statuses.items()},

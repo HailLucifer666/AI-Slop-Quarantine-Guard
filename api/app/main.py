@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.db.session import init_db
 from app.health_router import router as health_router
-from app.queue import already_seen, enqueue_webhook_delivery, ping_redis, release_delivery
+from app.queue import claim_and_queue_delivery, ping_redis
 from app.redaction import configure_redacting_logging
 from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
@@ -33,6 +33,37 @@ from app.store import reconcile_stale_scans
 configure_redacting_logging()
 
 logger = logging.getLogger(__name__)
+
+# The cap exists so an unauthenticated request cannot make the API buffer a multi-GB
+# body before the signature check even runs. It is set to GitHub's own documented
+# ceiling ("Payloads are capped at 25 MB", docs.github.com webhook events), so no
+# legitimate delivery is ever refused: a tighter number would buy nothing — the
+# buffer is bounded either way — while turning a real event into a failed delivery.
+# 1 MiB of headroom covers any framing difference in the transport.
+MAX_WEBHOOK_BYTES = 26 * 1024 * 1024
+
+
+async def _read_body_capped(request: Request, cap: int) -> bytes:
+    """Read a request body without ever holding more than `cap` bytes.
+
+    Content-Length is checked first (the cheap rejection); the streaming count is the
+    enforcement for chunked bodies, where no Content-Length is sent at all.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise HTTPException(status_code=413, detail="request body too large")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 # How often the API re-checks for scans whose worker died. The worker runs the same
 # reconciler at startup, but only the API can unwedge the dashboard when the worker
@@ -103,11 +134,12 @@ async def healthz():
 async def github_webhook(request: Request):
     """GitHub webhook handler.
 
-    HMAC-SHA256 verify (raw body) → dedupe by X-GitHub-Delivery → enqueue → 202.
-    No analysis happens here — that's the worker's job (Phase 2). The point is
-    to ACK in well under 10s so GitHub never times out and retries.
+    HMAC-SHA256 verify (raw body) → claim+enqueue in one atomic Redis write → 202.
+    No analysis happens here — that's the worker's job (Phase 2). The point is to ACK
+    well inside GitHub's 10s ceiling, because GitHub records a slow or non-2xx response
+    and does not retry it — recovery is an explicit redelivery (DEPLOYMENT §15).
     """
-    raw_body = await request.body()
+    raw_body = await _read_body_capped(request, MAX_WEBHOOK_BYTES)
     signature = request.headers.get("X-Hub-Signature-256", "")
     delivery_guid = request.headers.get("X-GitHub-Delivery", "")
     event = request.headers.get("X-GitHub-Event", "")
@@ -130,24 +162,28 @@ async def github_webhook(request: Request):
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="malformed JSON body")
 
-    # 3/4. Idempotency + enqueue. Two failure classes, two honest answers:
-    #   - Redis is down → 503, GitHub retries later, the worker backs off and
-    #     drains the queue once Redis returns (never a 500 traceback).
-    #   - any other enqueue failure → release the dedupe claim so the delivery is
-    #     retried instead of silently swallowed (the job exists nowhere).
+    # Validate the SHAPE here, on the side that can still answer with a status code.
+    # json.loads accepts any JSON value, so `"x"` or `42` used to be enqueued and then
+    # crash the worker on payload.get(...) - one delivery, one dead consumer.
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="webhook body must be a JSON object")
+
+    # 3/4. Claim the delivery and queue its job in ONE atomic Redis operation.
+    #   - Redis is down → 503: nothing was written, so an explicit redelivery is
+    #     accepted once Redis returns (never a 500 traceback), and the worker drains
+    #     the queue. GitHub does not retry by itself — see DEPLOYMENT §15.
+    #   - any other failure → propagate: the script rolled the claim back in the same
+    #     operation, so there is no half-state to undo and a redelivery is not deduped.
     try:
-        if await already_seen(delivery_guid):
-            logger.info("duplicate delivery ignored: %s", delivery_guid)
-            return JSONResponse({"status": "duplicate"}, status_code=200)
-        await enqueue_webhook_delivery(delivery_guid, event, payload)
+        accepted = await claim_and_queue_delivery(delivery_guid, event, payload)
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, OSError):
         raise HTTPException(
             status_code=503,
             detail="Webhook processing unavailable (Redis not reachable).",
         )
-    except Exception:
-        await release_delivery(delivery_guid)
-        raise
+    if not accepted:
+        logger.info("duplicate delivery ignored: %s", delivery_guid)
+        return JSONResponse({"status": "duplicate"}, status_code=200)
     logger.info("enqueued delivery=%s event=%s", delivery_guid, event)
 
     return JSONResponse({"status": "accepted"}, status_code=202)

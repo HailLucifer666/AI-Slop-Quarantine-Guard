@@ -174,6 +174,78 @@ async def test_npmrc_scope_downgrades_missing_to_advisory():
 
 
 @pytest.mark.asyncio
+async def test_a_subdirectory_npmrc_scope_also_downgrades_missing_to_advisory():
+    """A monorepo commonly keeps its private scope in web/.npmrc, not at the root.
+    Reading only the root made that scope's packages CERTAIN hallucinations."""
+    files = {
+        "web/package.json": '{"dependencies": {"@myorg/internal-tool": "^1.0.0"}}',
+        "web/.npmrc": "@myorg:registry=https://npm.mycompany.com/\n",
+    }
+    diff = (
+        "--- a/web/package.json\n+++ b/web/package.json\n@@ -0,0 +1,1 @@\n"
+        '+  "dependencies": {"@myorg/internal-tool": "^1.0.0"}\n'
+    )
+    ctx = _ctx(files, {"@myorg/internal-tool": Existence.MISSING})
+    findings = await check_dependencies(diff, ctx)
+
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.HIGH
+    assert findings[0].block_eligible is False
+
+
+@pytest.mark.asyncio
+async def test_a_root_npmrc_still_scopes_a_subdirectory_manifest():
+    """The scope file is looked up the way npm looks it up: at the manifest's own
+    directory and every ancestor up to the repo root."""
+    files = {
+        "web/package.json": '{"dependencies": {"@myorg/internal-tool": "^1.0.0"}}',
+        ".npmrc": "@myorg:registry=https://npm.mycompany.com/\n",
+    }
+    diff = (
+        "--- a/web/package.json\n+++ b/web/package.json\n@@ -0,0 +1,1 @@\n"
+        '+  "dependencies": {"@myorg/internal-tool": "^1.0.0"}\n'
+    )
+    ctx = _ctx(files, {"@myorg/internal-tool": Existence.MISSING})
+    findings = await check_dependencies(diff, ctx)
+
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.HIGH
+    assert findings[0].block_eligible is False
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_npmrc_scope_does_not_leak_across_directories():
+    """Ancestors only. `web/.npmrc` says nothing about `api/`, and treating it as
+    if it did would downgrade real hallucinations to unblockable advisories."""
+    files = {
+        "api/package.json": '{"dependencies": {"@myorg/internal-tool": "^1.0.0"}}',
+        "web/.npmrc": "@myorg:registry=https://npm.mycompany.com/\n",
+    }
+    diff = (
+        "--- a/api/package.json\n+++ b/api/package.json\n@@ -0,0 +1,1 @@\n"
+        '+  "dependencies": {"@myorg/internal-tool": "^1.0.0"}\n'
+    )
+    ctx = _ctx(files, {"@myorg/internal-tool": Existence.MISSING})
+    findings = await check_dependencies(diff, ctx)
+
+    assert len(findings) == 1
+    assert findings[0].confidence is Confidence.CERTAIN
+    assert findings[0].block_eligible is True
+
+
+# Probes for the two tests above, both run 2026-11-30 and both green BEFORE the
+# per-directory lookup landed:
+#   (a) replace the ancestor walk with a root-only fetch (depth == 0) →
+#       test_a_subdirectory_npmrc_scope_also_downgrades_missing_to_advisory fails,
+#       finding comes back CERTAIN instead of HIGH;
+#   (b) replace the walk with an over-wide fetch of a sibling's .npmrc →
+#       test_a_sibling_npmrc_scope_does_not_leak_across_directories fails,
+#       finding comes back HIGH instead of CERTAIN.
+# Under-scoping trips (a); over-scoping trips (b). A root-only lookup passes (b),
+# so neither test is a duplicate of the other.
+
+
+@pytest.mark.asyncio
 async def test_npmrc_scope_does_not_shield_unscoped_hallucination():
     # A private scope for @myorg must not blanket-downgrade an unrelated,
     # unscoped hallucinated package in the same file.

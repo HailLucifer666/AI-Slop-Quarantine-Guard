@@ -43,6 +43,12 @@ router = APIRouter(prefix="/api/scans", tags=["scans"])
 # live in ingest.read_zip; this just stops an oversized request body up front.
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
+# The declared Content-Length counts the whole multipart envelope, not just the file:
+# boundary lines and part headers ride along. Comparing that number against a
+# file-size limit would reject a file just under the cap while reporting "uploaded
+# file too large", so the envelope gets its own allowance.
+MULTIPART_ENVELOPE_SLACK_BYTES = 1024 * 1024  # 1 MiB
+
 
 @router.post("", status_code=202, dependencies=[Depends(require_api_key), Depends(rate_limit)])
 async def start_scan(request: Request):
@@ -112,8 +118,47 @@ async def _start_local_scan(body: dict) -> dict:
     return {"scan_id": scan_id}
 
 
+def _capped_receive(receive, cap: int):
+    """Wrap an ASGI ``receive`` so the cap binds *during* multipart parsing.
+
+    A Content-Length pre-check cannot see a chunked upload, which sends no length at
+    all. And counting the file afterwards is a post-mortem: request.form() pulls the
+    entire body through receive() first, spooling a file part to disk with no ceiling
+    of its own (measured 2026-11-30: a 4.2 KB body against a 64-byte cap was consumed
+    in full before the streaming count raised). Enforcing at the transport is the only
+    place that stops the allocation instead of reporting it.
+    """
+    total = 0
+
+    async def wrapped():
+        nonlocal total
+        message = await receive()
+        if message.get("type") == "http.request":
+            total += len(message.get("body", b""))
+            if total > cap:
+                raise HTTPException(status_code=413, detail="uploaded file too large")
+        return message
+
+    return wrapped
+
+
 async def _start_zip_scan(request: Request) -> dict:
-    form = await request.form()
+    # Cheap rejection first: a declared length over the cap never needs a byte read.
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_UPLOAD_BYTES + MULTIPART_ENVELOPE_SLACK_BYTES:
+                raise HTTPException(status_code=413, detail="uploaded file too large")
+        except ValueError:
+            pass
+
+    # The enforcement, for everything the declared length cannot cover (chunked
+    # bodies, or a body that lies about its length).
+    capped = Request(
+        request.scope,
+        _capped_receive(request.receive, MAX_UPLOAD_BYTES + MULTIPART_ENVELOPE_SLACK_BYTES),
+    )
+    form = await capped.form()
     upload = form.get("file")
     if upload is None or not hasattr(upload, "read"):
         raise HTTPException(status_code=400, detail="multipart upload requires a 'file' field")

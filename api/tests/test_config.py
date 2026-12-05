@@ -15,17 +15,40 @@ def test_development_allows_empty_secrets():
 
 def test_production_requires_webhook_secret():
     with pytest.raises(ValidationError, match="GITHUB_WEBHOOK_SECRET"):
-        Settings(environment="production", github_webhook_secret="", api_key="k")
+        Settings(environment="production", github_webhook_secret="", api_key="k" * 32)
 
 
 def test_production_requires_api_key():
     with pytest.raises(ValidationError, match="API_KEY"):
-        Settings(environment="production", github_webhook_secret="s", api_key="")
+        Settings(environment="production", github_webhook_secret="s" * 32, api_key="")
 
 
 def test_production_with_both_secrets_set_is_valid():
-    s = Settings(environment="production", github_webhook_secret="s", api_key="k")
+    s = Settings(
+        environment="production",
+        github_webhook_secret="s" * 32,
+        api_key="k" * 32,
+    )
     assert s.environment == "production"
+
+
+def test_production_rejects_a_published_placeholder_webhook_secret():
+    """`dev_secret` ships in docker-compose; anyone who reads the repo knows it."""
+    with pytest.raises(ValidationError, match="GITHUB_WEBHOOK_SECRET"):
+        Settings(
+            environment="production",
+            github_webhook_secret="dev_secret",
+            api_key="k" * 32,
+        )
+
+
+def test_production_rejects_a_short_api_key():
+    with pytest.raises(ValidationError, match="API_KEY"):
+        Settings(
+            environment="production",
+            github_webhook_secret="s" * 32,
+            api_key="short",
+        )
 
 
 # --- the default itself -------------------------------------------------------
@@ -52,7 +75,7 @@ def test_unset_environment_defaults_to_production_and_demands_secrets(monkeypatc
 def test_unset_environment_still_demands_an_api_key(monkeypatch):
     _clean_env(monkeypatch)
     with pytest.raises(ValidationError, match="API_KEY"):
-        Settings(_env_file=None, github_webhook_secret="s")
+        Settings(_env_file=None, github_webhook_secret="s" * 32)
 
 
 def test_opting_in_to_development_still_runs_open(monkeypatch):

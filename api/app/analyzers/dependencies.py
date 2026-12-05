@@ -171,7 +171,10 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
     exists_fn = repo_context.get("check_exists", check_exists)
 
     findings: List[Finding] = []
-    npmrc_scopes: Optional[set[str]] = None  # lazy, fetched at most once per scan
+    # `.npmrc` files are scoped to the directory they live in. A monorepo commonly
+    # keeps a private-scope mapping in web/.npmrc, not at the root; checking only the
+    # root turned that scope's packages into CERTAIN "does not exist" findings.
+    npmrc_by_dir: Dict[str, set[str]] = {}
     async with httpx.AsyncClient(timeout=10) as client:
         # Pass 1: fetch every manifest once and collect the names this repo itself
         # declares — a public-registry 404 for one of them is a workspace-internal
@@ -195,6 +198,35 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
             for eco, names in declared_all.items()
         }
 
+        async def _private_scopes_for(manifest_path: str) -> set[str]:
+            directory = manifest_path.rsplit("/", 1)[0] if "/" in manifest_path else ""
+            if directory in npmrc_by_dir:
+                return npmrc_by_dir[directory]
+            scopes: set[str] = set()
+            parts = directory.split("/") if directory else []
+            # Every ancestor directory from the manifest's own up to the repository
+            # root, closest first; later (higher) files can only add scopes.
+            #
+            # This is WIDER than npm, deliberately. npm reads the project .npmrc at the
+            # nearest package root, so a repo root .npmrc does not literally apply to a
+            # nested package that is not a workspace. We apply it anyway: the cost of
+            # being narrow is a false CERTAIN block on a private package, and this
+            # product must never block on an absence it cannot prove. The cost of being
+            # wide is a real hallucination reported as a HIGH advisory instead of a
+            # block - a missed block, which is the side this analyzer is calibrated to
+            # err on. A sibling's .npmrc is still excluded: it is not on npm's lookup
+            # path at any depth, so including it would buy nothing and cost the same.
+            #
+            # Cost to know about: this is one sequential fetch per ancestor per
+            # distinct directory (cached per directory within a scan).
+            for depth in range(len(parts), -1, -1):
+                candidate = "/".join(parts[:depth] + [".npmrc"])
+                content = await fetch_file(candidate)
+                if content:
+                    scopes |= npmrc_private_scopes(content)
+            npmrc_by_dir[directory] = scopes
+            return scopes
+
         for path, added in added_by_file.items():
             ecosystem = manifest_ecosystem(path)
             if ecosystem is None:
@@ -208,9 +240,9 @@ async def check_dependencies(diff: str, repo_context: dict) -> List[Finding]:
             # of a hallucinated package (see manifests.has_pip_extra_index/
             # npmrc_private_scopes) — never block on an absence we can't prove (G3).
             pip_private = ecosystem == "pypi" and has_pip_extra_index(content)
-            if ecosystem == "npm" and npmrc_scopes is None:
-                npmrc_content = await fetch_file(".npmrc")
-                npmrc_scopes = npmrc_private_scopes(npmrc_content) if npmrc_content else set()
+            npmrc_scopes = (
+                await _private_scopes_for(path) if ecosystem == "npm" else set()
+            )
 
             seen: set[str] = set()
             to_check: list[tuple[str, int, str]] = []

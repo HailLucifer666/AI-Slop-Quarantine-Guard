@@ -550,6 +550,27 @@ async def _recover_startup_state() -> None:
                 failures = 0
 
 
+def _decode_job(raw: object) -> Optional[dict]:
+    """A queue job is data, not a trusted instruction: syntax AND shape must hold.
+
+    A JSON array/scalar used to parse cleanly and then crash the consumer loop on
+    the first ``job.get(...)`` — one malformed message took the worker down.
+
+    ``UnicodeDecodeError`` is caught explicitly because it is NOT a
+    ``JSONDecodeError`` (both derive from ``ValueError``, on separate branches).
+    Redis hands back ``bytes``, and nothing constrains a queue message to valid
+    UTF-8, so a single non-UTF-8 payload would otherwise escape this guard and
+    kill the loop — the exact failure the guard exists to prevent.
+    """
+    if not isinstance(raw, (str, bytes, bytearray)):
+        return None
+    try:
+        job = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return None
+    return job if isinstance(job, dict) else None
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -620,10 +641,9 @@ async def run_worker() -> None:
         consecutive_failures = 0
 
         try:
-            try:
-                job = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                logger.error("dropping malformed job: %r", raw)
+            job = _decode_job(raw)
+            if job is None:
+                logger.error("dropping malformed or non-object job: %r", raw)
                 continue
 
             if key == SCAN_QUEUE_KEY or job.get("kind") == "scan":
@@ -639,7 +659,21 @@ async def run_worker() -> None:
                 logger.info("skip event=%s delivery=%s", job.get("event"), job.get("delivery_guid"))
                 continue
 
-            payload = job.get("payload", {})
+            payload = job.get("payload")
+            if not isinstance(payload, dict):
+                # _decode_job validates the OUTER object. A delivery whose payload is
+                # a string passed that check and then raised AttributeError on the
+                # next line, inside a try that had only `finally` - so it escaped
+                # run_worker() and ended the process. The queue is attacker-influenced
+                # (see the compose comment on Redis), so one message cost every queued
+                # scan. Depth matters as much as shape.
+                logger.error(
+                    "dropping job whose payload is a %s, not an object: %r",
+                    type(payload).__name__,
+                    raw,
+                )
+                continue
+
             action = payload.get("action")
             if action not in RELEVANT_ACTIONS:
                 logger.info("skip pull_request action=%s", action)
@@ -655,6 +689,12 @@ async def run_worker() -> None:
                 await analyze_pr(repo, pr_number, head_sha, installation_id)
             except Exception:
                 logger.exception("analyze_pr failed for %s#%s", repo, pr_number)
+        except Exception:
+            # Last line of defence. Everything above assumes a job shape the producer
+            # may not have sent; a consumer loop must pay for that with one message,
+            # never with the process. The job is still acked by the `finally` below -
+            # it cannot be executed, and re-queueing it would spin.
+            logger.exception("unhandled error while processing job: %r", raw)
         finally:
             # Ack unconditionally: whatever branch handled (or dropped) the job
             # above, it's fully done now — never left in the processing list.

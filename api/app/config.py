@@ -14,6 +14,20 @@ _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 # against THIS, not the process CWD (see _resolve_sqlite_path).
 _API_ROOT = Path(__file__).resolve().parents[1]
 
+# Values an operator is likely to copy from a README, .env.example or compose file.
+# Outside development these must fail closed: a published placeholder is a published
+# secret, and the validator used to accept any non-empty string.
+_PLACEHOLDER_SECRETS = frozenset({
+    "dev_secret", "dev-secret", "your_webhook_secret_here", "changeme", "change-me",
+    "secret", "password", "test", "example", "placeholder",
+})
+_MIN_SECRET_LENGTH = 16
+
+
+def _is_real_secret(value: str) -> bool:
+    v = value.strip()
+    return len(v) >= _MIN_SECRET_LENGTH and v.lower() not in _PLACEHOLDER_SECRETS
+
 
 def _resolve_sqlite_path(url_str: str) -> str:
     """Make a relative sqlite path absolute against api/, leaving other URLs alone.
@@ -119,10 +133,16 @@ class Settings(BaseSettings):
         development/demo (the default), never outside it.
         """
         if self.environment != "development":
-            if not self.github_webhook_secret:
-                raise ValueError("GITHUB_WEBHOOK_SECRET must be set outside development")
-            if not self.api_key:
-                raise ValueError("API_KEY must be set outside development")
+            if not _is_real_secret(self.github_webhook_secret):
+                raise ValueError(
+                    "GITHUB_WEBHOOK_SECRET must be a real secret outside development "
+                    f"({_MIN_SECRET_LENGTH}+ characters, not a published placeholder)"
+                )
+            if not _is_real_secret(self.api_key):
+                raise ValueError(
+                    "API_KEY must be a real secret outside development "
+                    f"({_MIN_SECRET_LENGTH}+ characters, not a published placeholder)"
+                )
         return self
 
 

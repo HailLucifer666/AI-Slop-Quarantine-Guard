@@ -23,27 +23,37 @@ Content-Type: application/json
 ### Response
 
 ```json
-{
-  "status": 202,
-  "message": "Queued for analysis"
-}
+{"status": "accepted"}
 ```
 
 **Status codes:**
-- `202 Accepted` – webhook received, queued, dedup check passed.
-- `400 Bad Request` – invalid JSON.
-- `401 Unauthorized` – signature mismatch.
-- `409 Conflict` – duplicate delivery (already processed).
-- `413 Payload Too Large` – >5MB.
-- `500 Internal Server Error` – DB/queue failure (retry expected).
+- `202 Accepted` – webhook received, signed, and queued. The dedupe claim and the
+  queue push are one atomic Redis operation, so a 202 always means the job exists.
+- `200 OK` – `{"status": "duplicate"}`. This `X-GitHub-Delivery` was already
+  accepted. Safe for GitHub to send again; nothing is queued twice.
+- `400 Bad Request` – missing `X-GitHub-Delivery`, malformed JSON, or a body that
+  is not a JSON object.
+- `401 Unauthorized` – missing, malformed, or mismatched signature.
+- `413 Payload Too Large` – body above the 26 MiB cap (declared or streamed).
+- `500 Internal Server Error` – the atomic write failed (Redis rejected the script,
+  e.g. the queue key has the wrong type). The claim was rolled back inside the same
+  operation, so a redelivery is safe.
+- `503 Service Unavailable` – Redis unreachable. Nothing was recorded, so an explicit
+  redelivery is accepted once Redis returns. GitHub does not retry by itself — see
+  `docs/DEPLOYMENT.md` §15.
 
 ### Processing
 
-1. Verify HMAC-SHA256 signature on raw body (constant-time comparison).
-2. Check `X-GitHub-Delivery` for dedup (DB lookup).
-3. Parse JSON payload.
-4. Enqueue job: `{installation_id, repo, pr_number, head_sha, ...}`.
-5. Return 202.
+1. Cap the body while it is read: declared `Content-Length` first, then each
+   streamed chunk, so an oversized delivery is never buffered.
+2. Verify HMAC-SHA256 on the raw bytes (constant-time comparison).
+3. Parse JSON and require an object — a scalar body is refused here, where a status
+   code can still reach the sender, not later in the worker.
+4. Claim `X-GitHub-Delivery` and push the job in **one** Redis operation (a Lua
+   `EVAL`): accepted, or already accepted. A failed push rolls the claim back in
+   the same script, so a delivery that was not queued stays redeliverable.
+5. Return 202 (accepted) or 200 (duplicate). Recovery steps for every status code
+   are in `docs/DEPLOYMENT.md` §15.
 6. Worker picks up job asynchronously.
 
 ---
