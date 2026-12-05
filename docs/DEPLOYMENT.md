@@ -443,6 +443,40 @@ Monthly estimate (free tier):
 
 ---
 
+## 15. Webhook Delivery Recovery
+
+Every status code the webhook returns has one recovery action, and only one of them
+needs an operator.
+
+| Response | What it means | What to do |
+|---|---|---|
+| `202 {"status":"accepted"}` | the dedupe claim and the job were written together | nothing |
+| `200 {"status":"duplicate"}` | this `X-GitHub-Delivery` was already accepted | nothing — the job is queued or already handled |
+| `503` | Redis was unreachable; nothing was recorded | wait: GitHub retries, and the retry is accepted once Redis is back |
+| `500` | the atomic write failed and the claim was rolled back | safe to redeliver; read the API log for the script error |
+
+GitHub retries non-2xx deliveries itself, with backoff, for up to three days. When
+that window is exhausted — or when the analysis is needed now — redeliver explicitly:
+GitHub App settings → **Advanced** → **Recent Deliveries** → **Redeliver**.
+
+Redelivery is always safe. It reuses the same `X-GitHub-Delivery` GUID, so if the
+original was accepted the redelivery answers `200 duplicate` and queues nothing twice;
+if it was never accepted, it is accepted now.
+
+One case does need the dedupe key removed first: a delivery that got a `202` but whose
+job never completed. The key (`slopguard:delivery:<guid>`, 24h TTL) outlives the job,
+so a plain redelivery would be deduped. Confirm the analysis really is missing before
+deleting it — if the job is merely still in flight, deleting the key and redelivering
+runs the analysis twice.
+
+```bash
+redis-cli DEL "slopguard:delivery:<guid>"
+```
+
+Then redeliver from the GitHub App page.
+
+---
+
 ## Checklist: Ready for Live
 
 - [ ] All services running and healthy.

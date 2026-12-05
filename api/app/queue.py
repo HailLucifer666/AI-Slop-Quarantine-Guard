@@ -10,14 +10,11 @@ RedisUnavailable contract in worker.py).
 import asyncio
 import collections.abc
 import json
-import logging
 from typing import Any
 
 import redis.asyncio as aioredis
 
 from app.config import settings
-
-logger = logging.getLogger("queue")
 
 
 async def _await_result(value: Any) -> Any:
@@ -91,45 +88,52 @@ async def ping_redis(timeout: float = 1.0) -> bool:
         return False
 
 
-async def already_seen(delivery_guid: str) -> bool:
-    """Mark a delivery GUID seen; return True if it was already seen.
+# Claim + enqueue must be ONE server-side operation. Two round trips (SET NX, then
+# LPUSH) leave a window between them: if the API dies after the claim is written but
+# before the job is, the dedupe key survives with no job behind it, and every GitHub
+# retry inside the TTL is answered "duplicate" — a PR silently never analysed. The
+# delete-on-failure that used to follow could only undo a failure the same process
+# survived to observe; it could not cover a crash.
+#
+# redis.pcall so a failing LPUSH (wrong-type key, OOM) is rolled back inside the same
+# script: a delivery whose enqueue failed is not a delivery we accepted.
+_CLAIM_AND_ENQUEUE_LUA = """
+local claimed = redis.call('SET', KEYS[1], '1', 'NX', 'EX', ARGV[2])
+if not claimed then
+  return 0
+end
+local pushed = redis.pcall('LPUSH', KEYS[2], ARGV[1])
+if type(pushed) == 'table' and pushed.err then
+  redis.call('DEL', KEYS[1])
+  return redis.error_reply('webhook enqueue failed: ' .. pushed.err)
+end
+return 1
+"""
 
-    Uses SET NX EX for atomic check-and-set. GitHub retries on timeout/5xx,
-    so duplicate deliveries will happen — this is the idempotency guard.
+
+async def claim_and_queue_delivery(delivery_guid: str, event: str, payload: dict) -> bool:
+    """Claim ``delivery_guid`` and queue its job as one atomic Redis operation.
+
+    Returns True when this call accepted the delivery — the dedupe key was taken
+    *and* the job was pushed — and False when the GUID was already accepted (GitHub
+    redelivering a request whose 202 it never received). Raises when Redis cannot be
+    reached or the push fails; nothing is left claimed in either case, so the retry
+    is processed instead of being deduped away.
+
+    Payload shape and the 24h dedupe expiry are unchanged from the two-step path.
     """
-    was_new = await get_redis().set(
-        f"{DEDUPE_KEY_PREFIX}{delivery_guid}", "1", nx=True, ex=DEDUPE_TTL_SECONDS
-    )
-    return not was_new
-
-
-async def release_delivery(delivery_guid: str) -> None:
-    """Undo an ``already_seen`` claim so GitHub's retry is processed, not deduped.
-
-    Called only when the enqueue that should have followed the claim failed: at that
-    point the job exists nowhere, and leaving the key set would turn a retryable
-    delivery into a permanently dropped PR. Best-effort — if Redis is unreachable we
-    could not have released it anyway, and the delivery is lost regardless.
-    """
-    try:
-        await get_redis().delete(f"{DEDUPE_KEY_PREFIX}{delivery_guid}")
-    except Exception:  # noqa: BLE001 — nothing better to do; the caller is already failing
-        # From here the claim survives its whole TTL, so every GitHub retry inside that
-        # window is answered "duplicate" for a job that exists nowhere: a silently
-        # dropped PR. A bare `pass` made the one failure this helper exists for
-        # invisible, and the caller's comment claimed it was logged.
-        logger.warning(
-            "could not release dedupe claim for delivery %s — retries will be answered "
-            "'duplicate' until the key expires",
-            delivery_guid,
-            exc_info=True,
-        )
-
-
-async def enqueue_webhook_delivery(delivery_guid: str, event: str, payload: dict) -> None:
-    """Push a raw webhook delivery onto the Redis queue for the worker (Phase 2)."""
     job = json.dumps({"delivery_guid": delivery_guid, "event": event, "payload": payload})
-    await _await_result(get_redis().lpush(WEBHOOK_QUEUE_KEY, job))
+    result = await _await_result(
+        get_redis().eval(
+            _CLAIM_AND_ENQUEUE_LUA,
+            2,
+            f"{DEDUPE_KEY_PREFIX}{delivery_guid}",
+            WEBHOOK_QUEUE_KEY,
+            job,
+            str(DEDUPE_TTL_SECONDS),
+        )
+    )
+    return bool(int(result))
 
 
 async def enqueue_scan(scan_id: int, source: str, ref: str) -> None:

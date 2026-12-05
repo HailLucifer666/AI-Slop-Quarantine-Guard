@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.db.session import init_db
 from app.health_router import router as health_router
-from app.queue import already_seen, enqueue_webhook_delivery, ping_redis, release_delivery
+from app.queue import claim_and_queue_delivery, ping_redis
 from app.redaction import configure_redacting_logging
 from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
@@ -167,29 +167,21 @@ async def github_webhook(request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="webhook body must be a JSON object")
 
-    # 3/4. Idempotency + enqueue. Two failure classes, two honest answers:
-    #   - Redis is down → 503, GitHub retries later, the worker backs off and
-    #     drains the queue once Redis returns (never a 500 traceback).
-    #   - any other enqueue failure → release the dedupe claim so the delivery is
-    #     retried instead of silently swallowed (the job exists nowhere).
+    # 3/4. Claim the delivery and queue its job in ONE atomic Redis operation.
+    #   - Redis is down → 503: nothing was written, so GitHub's retry is processed
+    #     once Redis returns (never a 500 traceback), and the worker drains the queue.
+    #   - any other failure → propagate: the script rolled the claim back in the same
+    #     operation, so there is no half-state to undo and the retry is not deduped.
     try:
-        if await already_seen(delivery_guid):
-            logger.info("duplicate delivery ignored: %s", delivery_guid)
-            return JSONResponse({"status": "duplicate"}, status_code=200)
-        await enqueue_webhook_delivery(delivery_guid, event, payload)
+        accepted = await claim_and_queue_delivery(delivery_guid, event, payload)
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, OSError):
-        # A claim may have been SET before the enqueue LPUSH failed. Never leave it
-        # behind: GitHub's retry would then be answered "duplicate" and the PR would
-        # never be analyzed. The release itself may also fail while Redis is down;
-        # that is logged by the helper and cannot be improved here.
-        await release_delivery(delivery_guid)
         raise HTTPException(
             status_code=503,
             detail="Webhook processing unavailable (Redis not reachable).",
         )
-    except Exception:
-        await release_delivery(delivery_guid)
-        raise
+    if not accepted:
+        logger.info("duplicate delivery ignored: %s", delivery_guid)
+        return JSONResponse({"status": "duplicate"}, status_code=200)
     logger.info("enqueued delivery=%s event=%s", delivery_guid, event)
 
     return JSONResponse({"status": "accepted"}, status_code=202)

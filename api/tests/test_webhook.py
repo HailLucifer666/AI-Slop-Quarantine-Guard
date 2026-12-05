@@ -1,17 +1,23 @@
-"""Test the webhook spine: HMAC verify → dedupe → enqueue → 202.
+"""Test the webhook spine: HMAC verify → atomic claim+enqueue → 202.
 
-Redis-backed helpers (already_seen, enqueue_webhook_delivery) are monkeypatched
-so the tests run with no live Redis. This proves the handler's control flow.
+The handler-level control flow is tested with the atomic helper faked, so it runs
+with no live Redis. The last two tests drive the real handler against a real
+server (CI's redis service, or a local one) because the property they pin —
+claim and job are written together, and a delivery that was not accepted stays
+redeliverable — cannot be observed through a fake.
 """
 
 import hashlib
 import hmac
 import json
+import socket
+import urllib.parse
 
 import pytest
+import redis
 from fastapi.testclient import TestClient
 
-from app import main
+from app import main, queue
 from app.config import settings
 
 SECRET = "test_secret"
@@ -23,31 +29,30 @@ def _sign(body: bytes) -> str:
 
 @pytest.fixture
 def client(monkeypatch):
-    """TestClient with a fixed secret and fake (in-memory) queue helpers."""
+    """TestClient with a fixed secret and a fake atomic claim+enqueue.
+
+    Patching only `claim_and_queue_delivery` is deliberate: if the handler ever
+    goes back to the two-step already_seen/enqueue path, nothing here intercepts
+    it, the request reaches a real Redis or raises, and these tests fail.
+    """
     monkeypatch.setattr(settings, "github_webhook_secret", SECRET)
 
-    seen: set[str] = set()
+    claimed: set[str] = set()
     enqueued: list[dict] = []
 
-    async def fake_already_seen(guid: str) -> bool:
-        if guid in seen:
-            return True
-        seen.add(guid)
-        return False
-
-    async def fake_enqueue(guid: str, event: str, payload: dict) -> None:
+    async def fake_claim(guid: str, event: str, payload: dict) -> bool:
+        if guid in claimed:
+            return False
+        claimed.add(guid)
         enqueued.append({"delivery_guid": guid, "event": event, "payload": payload})
+        return True
 
-    async def fake_release(guid: str) -> None:
-        seen.discard(guid)
-
-    monkeypatch.setattr(main, "already_seen", fake_already_seen)
-    monkeypatch.setattr(main, "enqueue_webhook_delivery", fake_enqueue)
-    monkeypatch.setattr(main, "release_delivery", fake_release)
+    monkeypatch.setattr(main, "claim_and_queue_delivery", fake_claim)
 
     c = TestClient(main.app)
     c.enqueued = enqueued  # expose for assertions
-    c.seen = seen
+    c.claimed = claimed
+    c.claim = fake_claim
     return c
 
 
@@ -81,10 +86,10 @@ def test_webhook_returns_503_when_redis_down(client, monkeypatch):
     """Redis down → 503, not 500: GitHub retries the delivery later, and the
     worker drains the queue once Redis returns. Mutation (2026-11-11): remove
     the except in github_webhook -> a 500 traceback instead of this 503."""
-    async def boom(guid: str) -> bool:
+    async def boom(guid: str, event: str, payload: dict) -> bool:
         raise ConnectionError("redis down")
 
-    monkeypatch.setattr(main, "already_seen", boom)
+    monkeypatch.setattr(main, "claim_and_queue_delivery", boom)
     body = json.dumps({"action": "opened"}).encode()
     resp = _post(client, body)
     assert resp.status_code == 503
@@ -143,24 +148,26 @@ def test_malformed_json_body_400_not_500(client):
     assert client.enqueued == []
 
 
-def test_a_failed_enqueue_does_not_consume_the_delivery_guid(client, monkeypatch):
-    """GitHub retries a delivery it never got a 2xx for. Claiming the dedupe key before
-    the job was durably queued meant that retry was answered 200 {"status":"duplicate"}
-    and the PR was never analysed — silently, with no error anywhere.
+def test_an_enqueue_failure_consumes_nothing(client, monkeypatch):
+    """GitHub retries a delivery it never got a 2xx for.
+
+    The old path claimed the dedupe key first, then queued; a failure in between
+    had to be undone by the same process. Now the claim and the push are one write:
+    a failure means nothing was accepted, so the retry takes the normal path instead
+    of being answered "duplicate" for a job that exists nowhere.
     """
     body = json.dumps({"action": "opened"}).encode()
-    real_enqueue = main.enqueue_webhook_delivery
 
-    async def failing_enqueue(guid, event, payload):
-        raise RuntimeError("redis unavailable")
+    async def failing_claim(guid, event, payload):
+        raise RuntimeError("unexpected enqueue failure")
 
-    monkeypatch.setattr(main, "enqueue_webhook_delivery", failing_enqueue)
+    monkeypatch.setattr(main, "claim_and_queue_delivery", failing_claim)
     with pytest.raises(RuntimeError):
         _post(client, body, guid="guid-retry")
-    assert "guid-retry" not in client.seen  # the claim was released
+    assert "guid-retry" not in client.claimed  # nothing was accepted
 
     # GitHub retries the same delivery; it must be processed, not deduped away.
-    monkeypatch.setattr(main, "enqueue_webhook_delivery", real_enqueue)
+    monkeypatch.setattr(main, "claim_and_queue_delivery", client.claim)
     resp = _post(client, body, guid="guid-retry")
     assert resp.status_code == 202
     assert [j["delivery_guid"] for j in client.enqueued] == ["guid-retry"]
@@ -170,7 +177,7 @@ def test_malformed_json_does_not_consume_the_delivery_guid(client):
     """A body we could not read was never a delivery we handled."""
     resp = _post(client, b"{not json", guid="guid-bad")
     assert resp.status_code == 400
-    assert "guid-bad" not in client.seen
+    assert "guid-bad" not in client.claimed
 
 
 def test_a_json_scalar_body_is_rejected_before_it_is_queued(client):
@@ -181,28 +188,7 @@ def test_a_json_scalar_body_is_rejected_before_it_is_queued(client):
 
     assert resp.status_code == 400
     assert client.enqueued == []
-    assert "guid-scalar" not in client.seen  # nothing claimed, so a retry is accepted
-
-
-def test_a_redis_outage_during_enqueue_also_releases_the_claim(client, monkeypatch):
-    """The redis-specific branch returns 503 *and* must release the claim.
-
-    The generic-exception branch already did; this one returned 503 with the key
-    still SET, so every GitHub retry was answered "duplicate" and the PR was never
-    analysed. Different branch, same obligation.
-    """
-    import redis
-
-    async def failing_enqueue(guid, event, payload):
-        raise redis.exceptions.ConnectionError("redis down")
-
-    body = json.dumps({"action": "opened"}).encode()
-    monkeypatch.setattr(main, "enqueue_webhook_delivery", failing_enqueue)
-
-    resp = _post(client, body, guid="guid-503")
-
-    assert resp.status_code == 503
-    assert "guid-503" not in client.seen
+    assert "guid-scalar" not in client.claimed  # nothing claimed, so a retry is accepted
 
 
 @pytest.mark.asyncio
@@ -278,3 +264,97 @@ def test_the_route_actually_calls_the_cap(client, monkeypatch):
 
     assert resp.status_code == 413
     assert client.enqueued == []
+
+
+# ------------------------------------------------------------ live-Redis spine
+
+
+def _redis_parts() -> tuple[str, int]:
+    parsed = urllib.parse.urlparse(settings.redis_url)
+    return parsed.hostname or "localhost", parsed.port or 6379
+
+
+def _redis_up() -> bool:
+    host, port = _redis_parts()
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+requires_redis = pytest.mark.skipif(
+    not _redis_up(), reason="no Redis listening on the configured redis_url"
+)
+
+
+@pytest.fixture
+def live_stack(monkeypatch):
+    """Real handler + real Redis, on DB 15 so the app's DB 0 queue is untouched.
+
+    TestClient gives each request its own event loop unless it is used as a context
+    manager, so the cached async client is dropped before every post — otherwise the
+    second request would reuse a connection bound to the first, now-closed loop.
+    """
+    host, port = _redis_parts()
+    url = f"redis://{host}:{port}/15"
+    monkeypatch.setattr(settings, "github_webhook_secret", SECRET)
+    monkeypatch.setattr(settings, "redis_url", url)
+
+    inspector = redis.Redis(host=host, port=port, db=15, decode_responses=True)
+    inspector.flushdb()
+    client = TestClient(main.app)
+
+    class _Stack:
+        def __init__(self) -> None:
+            self.inspector = inspector
+            self.url = url
+
+        def post(self, body: bytes, guid: str):
+            queue._redis = None
+            return _post(client, body, guid=guid)
+
+    try:
+        yield _Stack()
+    finally:
+        inspector.flushdb()
+        inspector.close()
+
+
+@requires_redis
+def test_a_lost_202_is_a_duplicate_and_the_job_stays_queued(live_stack):
+    """A response GitHub never received: it retries the same delivery.
+
+    The retry must be answered 200 duplicate *and* the job from the first request
+    must still be in the queue exactly once. The old claim-without-job state fails
+    this: the retry is deduped and llen is 0.
+    """
+    body = json.dumps({"action": "opened", "number": 7}).encode()
+
+    first = live_stack.post(body, guid="guid-lost")
+    retry = live_stack.post(body, guid="guid-lost")
+
+    assert first.status_code == 202
+    assert retry.status_code == 200
+    assert retry.json() == {"status": "duplicate"}
+    assert live_stack.inspector.llen(queue.WEBHOOK_QUEUE_KEY) == 1
+
+
+@requires_redis
+def test_redis_down_before_acceptance_leaves_the_delivery_redeliverable(live_stack, monkeypatch):
+    """No Redis, no acceptance: 503 and nothing recorded.
+
+    The same delivery arriving after Redis returns is accepted and queued once —
+    GitHub's normal retry behaviour is the recovery path.
+    """
+    body = json.dumps({"action": "opened"}).encode()
+
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:1/15")
+    down = live_stack.post(body, guid="guid-down")
+    assert down.status_code == 503
+
+    monkeypatch.setattr(settings, "redis_url", live_stack.url)
+    up = live_stack.post(body, guid="guid-down")
+
+    assert up.status_code == 202
+    assert live_stack.inspector.llen(queue.WEBHOOK_QUEUE_KEY) == 1

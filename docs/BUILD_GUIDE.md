@@ -208,7 +208,7 @@ Speed matters here. GitHub expects a response within a few seconds. All heavy wo
 - [ ] Server responds 202 in under 1 second
 - [ ] Job appears in Redis queue
 - [ ] Row appears in `webhook_deliveries` table in Postgres
-- [ ] Redeliver the same webhook from GitHub App settings → second delivery is accepted (202) but not re-queued
+- [ ] Redeliver the same webhook from GitHub App settings → second delivery is answered `200 {"status":"duplicate"}` and not re-queued
 - [ ] Send a request with a wrong signature → server returns 401
 - [ ] `GET /healthz` returns 200 `{"status":"ok"}`
 

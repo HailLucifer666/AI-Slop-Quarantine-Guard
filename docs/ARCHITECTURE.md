@@ -229,9 +229,9 @@ Yellow means "we checked what we could, but some checks were uncertain." This is
 
 The webhook handler applies these checks in order before any business logic runs:
 
-1. **Max payload size check** — reject anything over 5 MB with 413 before JSON parsing (DoS guard).
+1. **Max payload size check** — reject anything over 26 MiB with 413 before JSON parsing (DoS guard), checking the declared length first and each streamed chunk after.
 2. **HMAC-SHA256 verification** — on the raw request body, constant-time comparison. 401 on mismatch.
-3. **Dedupe on `X-GitHub-Delivery`** — checked in Redis (fast path) and Postgres (durable). Redeliveries are silently accepted with 202 but not re-queued.
+3. **Dedupe on `X-GitHub-Delivery`** — the Redis claim and the queue push are one atomic operation (a Lua `EVAL`), so a claim is never left behind without its job. A redelivery is answered `200 {"status":"duplicate"}` and is not re-queued; a delivery that was never queued stays redeliverable.
 4. **Cloudflare WAF** — locks webhook endpoint to GitHub's published IP ranges. Rate limiting at the edge before traffic reaches the API server.
 
 **ACK target:** < 500 ms (p95) from receipt to 202 response. All heavy work happens in the worker, not the webhook handler.
