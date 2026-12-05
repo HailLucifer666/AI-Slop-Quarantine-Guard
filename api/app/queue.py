@@ -40,7 +40,9 @@ SCAN_QUEUE_KEY = "slopguard:scan_queue"
 WEBHOOK_PROCESSING_KEY = f"{WEBHOOK_QUEUE_KEY}:processing"
 SCAN_PROCESSING_KEY = f"{SCAN_QUEUE_KEY}:processing"
 DEDUPE_KEY_PREFIX = "slopguard:delivery:"
-DEDUPE_TTL_SECONDS = 86400  # 24h — long enough to cover GitHub's retry window
+# GitHub never retries a failed delivery by itself, so 24h covers a same-day explicit
+# redelivery without deduping a genuinely new event forever.
+DEDUPE_TTL_SECONDS = 86400
 
 _redis: aioredis.Redis | None = None
 
@@ -90,9 +92,9 @@ async def ping_redis(timeout: float = 1.0) -> bool:
 
 # Claim + enqueue must be ONE server-side operation. Two round trips (SET NX, then
 # LPUSH) leave a window between them: if the API dies after the claim is written but
-# before the job is, the dedupe key survives with no job behind it, and every GitHub
-# retry inside the TTL is answered "duplicate" — a PR silently never analysed. The
-# delete-on-failure that used to follow could only undo a failure the same process
+# before the job is, the dedupe key survives with no job behind it, and every
+# redelivery inside the TTL is answered "duplicate" — a PR silently never analysed.
+# The delete-on-failure that used to follow could only undo a failure the same process
 # survived to observe; it could not cover a crash.
 #
 # redis.pcall so a failing LPUSH (wrong-type key, OOM) is rolled back inside the same

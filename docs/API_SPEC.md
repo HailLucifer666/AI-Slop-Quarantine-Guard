@@ -35,8 +35,9 @@ Content-Type: application/json
   is not a JSON object.
 - `401 Unauthorized` – missing, malformed, or mismatched signature.
 - `413 Payload Too Large` – body above the 26 MiB cap (declared or streamed).
-- `503 Service Unavailable` – Redis unreachable. Nothing was recorded, so GitHub's
-  retry is processed once Redis returns.
+- `503 Service Unavailable` – Redis unreachable. Nothing was recorded, so an explicit
+  redelivery is accepted once Redis returns. GitHub does not retry by itself — see
+  `docs/DEPLOYMENT.md` §15.
 
 ### Processing
 

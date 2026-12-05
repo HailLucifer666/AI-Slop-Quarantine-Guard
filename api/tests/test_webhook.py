@@ -83,9 +83,10 @@ def test_healthz_reports_redis_state(client, monkeypatch):
 
 
 def test_webhook_returns_503_when_redis_down(client, monkeypatch):
-    """Redis down → 503, not 500: GitHub retries the delivery later, and the
-    worker drains the queue once Redis returns. Mutation (2026-11-11): remove
-    the except in github_webhook -> a 500 traceback instead of this 503."""
+    """Redis down → 503, not 500: nothing was accepted, so an explicit redelivery
+    succeeds once Redis returns, and the worker drains the queue. Mutation
+    (2026-11-11): remove the except in github_webhook -> a 500 traceback instead of
+    this 503."""
     async def boom(guid: str, event: str, payload: dict) -> bool:
         raise ConnectionError("redis down")
 
@@ -149,12 +150,12 @@ def test_malformed_json_body_400_not_500(client):
 
 
 def test_an_enqueue_failure_consumes_nothing(client, monkeypatch):
-    """GitHub retries a delivery it never got a 2xx for.
+    """A sender that never got a 2xx may redeliver the same delivery.
 
     The old path claimed the dedupe key first, then queued; a failure in between
     had to be undone by the same process. Now the claim and the push are one write:
-    a failure means nothing was accepted, so the retry takes the normal path instead
-    of being answered "duplicate" for a job that exists nowhere.
+    a failure means nothing was accepted, so the redelivery takes the normal path
+    instead of being answered "duplicate" for a job that exists nowhere.
     """
     body = json.dumps({"action": "opened"}).encode()
 
@@ -166,7 +167,7 @@ def test_an_enqueue_failure_consumes_nothing(client, monkeypatch):
         _post(client, body, guid="guid-retry")
     assert "guid-retry" not in client.claimed  # nothing was accepted
 
-    # GitHub retries the same delivery; it must be processed, not deduped away.
+    # The sender redelivers the same delivery; it must be processed, not deduped away.
     monkeypatch.setattr(main, "claim_and_queue_delivery", client.claim)
     resp = _post(client, body, guid="guid-retry")
     assert resp.status_code == 202
@@ -323,7 +324,7 @@ def live_stack(monkeypatch):
 
 @requires_redis
 def test_a_lost_202_is_a_duplicate_and_the_job_stays_queued(live_stack):
-    """A response GitHub never received: it retries the same delivery.
+    """A response the sender never received: it redelivers the same delivery.
 
     The retry must be answered 200 duplicate *and* the job from the first request
     must still be in the queue exactly once. The old claim-without-job state fails

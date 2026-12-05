@@ -290,8 +290,9 @@ async def test_claim_and_enqueue_reports_a_duplicate(monkeypatch):
 @requires_redis
 @pytest.mark.asyncio
 async def test_repeated_delivery_claims_once_and_queues_one_job(live_redis):
-    """GitHub retries any delivery it did not get a 2xx for. Retrying must find the
-    job already in the queue — not claim a second time, and not queue a second job."""
+    """A sender that never got a 2xx redelivers explicitly — GitHub does not retry by
+    itself. The redelivery must find the job already in the queue: not claim a second
+    time, and not queue a second job."""
     first = await queue.claim_and_queue_delivery(
         "guid-repeat", "pull_request", {"action": "opened"}
     )
@@ -336,7 +337,7 @@ async def test_a_failed_enqueue_rolls_the_claim_back(live_redis):
 
     Making the queue key a string forces the script's LPUSH to fail *after* the SET
     succeeded. The script must delete the claim before returning the error: a delivery
-    whose enqueue failed is not a delivery we accepted, and GitHub's retry must not be
+    whose enqueue failed is not a delivery we accepted, and a redelivery must not be
     answered "duplicate".
 
     Mutation: drop the pcall/DEL rollback -> the claim survives and the second call

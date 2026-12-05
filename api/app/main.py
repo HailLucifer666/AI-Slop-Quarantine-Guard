@@ -168,10 +168,11 @@ async def github_webhook(request: Request):
         raise HTTPException(status_code=400, detail="webhook body must be a JSON object")
 
     # 3/4. Claim the delivery and queue its job in ONE atomic Redis operation.
-    #   - Redis is down → 503: nothing was written, so GitHub's retry is processed
-    #     once Redis returns (never a 500 traceback), and the worker drains the queue.
+    #   - Redis is down → 503: nothing was written, so an explicit redelivery is
+    #     accepted once Redis returns (never a 500 traceback), and the worker drains
+    #     the queue. GitHub does not retry by itself — see DEPLOYMENT §15.
     #   - any other failure → propagate: the script rolled the claim back in the same
-    #     operation, so there is no half-state to undo and the retry is not deduped.
+    #     operation, so there is no half-state to undo and a redelivery is not deduped.
     try:
         accepted = await claim_and_queue_delivery(delivery_guid, event, payload)
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, OSError):

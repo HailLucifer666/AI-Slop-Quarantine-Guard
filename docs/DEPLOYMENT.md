@@ -452,12 +452,13 @@ needs an operator.
 |---|---|---|
 | `202 {"status":"accepted"}` | the dedupe claim and the job were written together | nothing |
 | `200 {"status":"duplicate"}` | this `X-GitHub-Delivery` was already accepted | nothing — the job is queued or already handled |
-| `503` | Redis was unreachable; nothing was recorded | wait: GitHub retries, and the retry is accepted once Redis is back |
+| `503` | Redis was unreachable; nothing was recorded | redeliver once Redis is back — GitHub will not do it for you |
 | `500` | the atomic write failed and the claim was rolled back | safe to redeliver; read the API log for the script error |
 
-GitHub retries non-2xx deliveries itself, with backoff, for up to three days. When
-that window is exhausted — or when the analysis is needed now — redeliver explicitly:
-GitHub App settings → **Advanced** → **Recent Deliveries** → **Redeliver**.
+**GitHub does not retry failed deliveries itself.** It records the non-2xx response in
+the app's delivery log and leaves recovery to the operator. Redeliver explicitly:
+GitHub App settings → **Advanced** → **Recent Deliveries** → **Redeliver**, or with the
+REST API (`POST /app/hook/deliveries/{delivery_id}/attempts`).
 
 Redelivery is always safe. It reuses the same `X-GitHub-Delivery` GUID, so if the
 original was accepted the redelivery answers `200 duplicate` and queues nothing twice;
