@@ -50,11 +50,49 @@ async def _offline_overrides() -> Dict[str, Callable[..., Any]]:
     async def no_license_data(_ecosystem, _name, _client=None):
         return None
 
-    return {
+    async def no_registry_age(_ecosystem, _name, _client=None):
+        # Unknown first-release date: SQG007's established-package gate declines to
+        # downgrade rather than inventing an age. Fail-safe, and no HTTP.
+        return None
+
+    async def unknown_action_ref(_owner, _repo, _ref, _client=None):
+        # No network: SQG010 must report the ref as unverified, never as 404.
+        return Existence.UNKNOWN
+
+    async def unknown_oci_tag(_registry, _repository, _tag, _client=None):
+        return Existence.UNKNOWN
+
+    async def no_sdk_surface(_distribution, _version, _client=None):
+        # No network: SQG011 must disclose that it could not read the wheel, never
+        # infer a symbol's absence from a surface it does not have.
+        from app.sdk_index import SurfaceUnavailable
+
+        return SurfaceUnavailable(
+            "sqg011_offline", "offline mode does not download wheels"
+        )
+
+    stubs: Dict[str, Callable[..., Any]] = {
         "check_exists": unknown_existence,
         "query_batch": no_vuln_data,
         "fetch_license": no_license_data,
+        "created_fn": no_registry_age,
+        "verify_action_ref": unknown_action_ref,
+        "verify_oci_tag": unknown_oci_tag,
+        "fetch_sdk_surface": no_sdk_surface,
     }
+    # The set comes from scan.py, not from this dict: a boundary added there and not
+    # stubbed here would silently fall back to the LIVE client, which is exactly how
+    # `--offline` used to make HTTP calls (SQG007's registry age, 2026-12-02). Fail
+    # loudly instead.
+    from app.scan import NETWORK_BOUNDARIES
+
+    missing = sorted(set(NETWORK_BOUNDARIES) - set(stubs))
+    if missing:
+        raise RuntimeError(
+            f"offline mode has no stub for network boundary(ies): {missing}. "
+            f"Add one in app.cli_scan._offline_overrides."
+        )
+    return {name: stubs[name] for name in NETWORK_BOUNDARIES}
 
 
 def _print_report(path: str, result: dict, sha: Optional[str], digest: str) -> None:

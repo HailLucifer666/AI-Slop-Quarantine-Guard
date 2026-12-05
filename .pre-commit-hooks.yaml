@@ -1,0 +1,23 @@
+# pre-commit hook definition for the SQG repository.
+#
+# `language: system` because the Python package lives in `api/`, not at the repo
+# root: a `language: python` hook would `pip install .` at the root, where there is
+# no project. Install `sqg` first (`pip install ./api`) and this hook runs the
+# installed command.
+#
+# The hook scans the INDEX (`--staged`), which is what the commit will contain.
+# `sqg-hook` is the advisory wrapper: a finding is printed but does NOT fail the
+# commit; only an operational failure (exit 3) does. Pass `--profile strict_ci` in
+# `args` to make a calibrated, witnessed finding block instead.
+- id: sqg
+  name: AI Slop Quarantine Guard (staged diff)
+  description: >-
+    Diff-scoped SQG scan of the staged change. Advisory: findings are printed but
+    do not fail the commit; an operational failure does. Blocking requires
+    --profile strict_ci (or local_audit) in args and a measured calibration ledger.
+  entry: sqg-hook --profile pr_advisory --format text
+  language: system
+  pass_filenames: false
+  always_run: true
+  require_serial: true
+  stages: [pre-commit]

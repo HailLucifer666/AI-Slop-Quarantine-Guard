@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     # production — and a miss meant forgeable webhooks, an open scan API, and
     # local-folder scans, all silently. You opt IN to development (.env.example does).
     environment: str = "production"
+    # Set ONLY by the `sqg` console entry point (app/cli_entry.py), before app.config
+    # is imported. A CLI process accepts no webhooks and serves no scan API, so the
+    # server-only requirements below (webhook secret AND API key) do not describe it.
+    # This is not a new bypass class: an operator can already turn the guard off with
+    # ENVIRONMENT=development; this flag only lets a process that genuinely is not the
+    # server say so. main.py and worker.run_worker call assert_server_entrypoint() and
+    # refuse to start if the flag was inherited from a shared environment.
+    sqg_cli: bool = False
     dashboard_url: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     llm_base_url: str = "https://integrate.api.nvidia.com/v1"
@@ -87,6 +95,19 @@ class Settings(BaseSettings):
     # client IP even in open mode (<=0 disables).
     api_key: str = ""
     rate_limit_per_minute: int = 60
+    # The adjudication credential (Wave 3C). A dismissal verdict moves a rule's measured
+    # precision, so it needs a credential the reporter cannot forge. Empty means the
+    # endpoint REFUSES (503) rather than opening — see api_security.require_adjudicator.
+    admin_api_key: str = ""
+    # Multi-tenant mode. OFF by default: the current product is one install, and
+    # turning tenancy on changes what a scan request must present. When ON, every scan
+    # creation needs a live tenant API key and is counted against that tenant's daily
+    # quota — see api_security.tenant_context.
+    tenant_mode: bool = False
+    # Where the outbox sends `scan.completed`. Empty is a valid, HONEST configuration:
+    # the dispatcher marks the row dispatched and records "skipped: no destination", so
+    # the row says what happened instead of looking like a delivery that vanished.
+    notify_webhook_url: str = ""
 
     # Scan budgets. There is deliberately no fixed file-count or total-byte cap:
     # SCAN_MEMORY_BUDGET_MB=0 derives the ceiling from available RAM (40%, floor
@@ -132,7 +153,7 @@ class Settings(BaseSettings):
         API_KEY leaves scan creation/reads open to anyone. Both are fine in
         development/demo (the default), never outside it.
         """
-        if self.environment != "development":
+        if self.environment != "development" and not self.sqg_cli:
             if not _is_real_secret(self.github_webhook_secret):
                 raise ValueError(
                     "GITHUB_WEBHOOK_SECRET must be a real secret outside development "
@@ -147,3 +168,20 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def assert_server_entrypoint(entrypoint: str) -> None:
+    """Refuse to run the API or worker with the CLI's marker set.
+
+    ``sqg_cli`` skips the two server-secret requirements, which is correct only for a
+    process that accepts no webhooks and serves no scans. A shared environment
+    (docker-compose env_file, a Kubernetes ConfigMap, an exported shell variable) can
+    hand ``SQG_CLI=1`` to a server too; this turns that inheritance into a startup
+    failure instead of a silently forgeable webhook and an open scan API.
+    """
+    if settings.sqg_cli:
+        raise RuntimeError(
+            f"SQG_CLI=1 is set but {entrypoint} is a server entry point. That marker "
+            "belongs to the local sqg CLI and must not be present in a server's "
+            "environment; unset it before starting the API or worker."
+        )

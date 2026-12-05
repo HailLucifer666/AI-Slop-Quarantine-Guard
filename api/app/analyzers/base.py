@@ -18,7 +18,10 @@ from app.redaction import redact_finding
 # recorded by different revisions stay distinguishable in a stored scan.
 # 1.1 — 2026-11-12: SQG002 key-material requirement + label-echo skip; SQG003 TODO marker forms.
 # 2.0 — 2026-11-26: Tree-sitter AST SAST & placeholders; SQG002 entropy/sentinel/taxonomy precision.
-RULE_VERSION = "2.0"
+# 3.0 — 2026-12-02: 6-axis schema (tier/evidence/verification/introduced state, witness,
+#       occurrence_id) — a finding now carries how strong its CLAIM is, separately from
+#       how confident the detector is, and only a witnessed PROVEN finding may block.
+RULE_VERSION = "3.0"
 
 
 class Confidence(str, Enum):
@@ -26,6 +29,75 @@ class Confidence(str, Enum):
     CERTAIN = "CERTAIN"
     HIGH = "HIGH"
     MEDIUM = "MEDIUM"
+
+
+class VerificationTier(str, Enum):
+    """How strong the CLAIM is — orthogonal to confidence, which says how sure.
+
+    PROVEN means the finding carries a witness a third party can re-check: a registry
+    answered 404, a token matched its provider's published format. HEURISTIC means a
+    pattern fired. EXTERNAL_ADVISORY means another tool said so (SARIF import) and it
+    can never block, because we cannot re-check someone else's proof.
+    """
+    PROVEN = "PROVEN"
+    HEURISTIC = "HEURISTIC"
+    EXTERNAL_ADVISORY = "EXTERNAL_ADVISORY"
+
+
+class EvidenceStrength(str, Enum):
+    """What kind of support backs the finding, independent of its tier."""
+    DIRECT = "DIRECT"              # the authority itself was observed (404, 200, file span)
+    CORROBORATED = "CORROBORATED"  # two independent sources agree
+    HEURISTIC = "HEURISTIC"        # a pattern fired
+    INSUFFICIENT = "INSUFFICIENT"
+
+
+class VerificationState(str, Enum):
+    """Whether the claim was actually verified against its authority."""
+    VERIFIED = "VERIFIED"
+    CONTRADICTED = "CONTRADICTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    NOT_RUN = "NOT_RUN"
+
+
+class IntroducedState(str, Enum):
+    """Did this change bring the problem, or did it already exist?
+
+    Always UNKNOWN unless a caller with a base revision says otherwise; inferring
+    INTRODUCED from a whole-repo scan would claim something the scan cannot see.
+    """
+    INTRODUCED = "INTRODUCED"
+    WORSENED = "WORSENED"
+    UNCHANGED = "UNCHANGED"
+    RESOLVED = "RESOLVED"
+    UNKNOWN = "UNKNOWN"
+
+
+class RemediationTier(str, Enum):
+    """The five-rung remediation ladder.
+
+    Only VALIDATED_PATCH may be offered as a one-click suggestion: the patch was
+    applied in isolation, re-parsed, and the detector re-run on the result.
+    """
+    NONE = "NONE"
+    GUIDANCE = "GUIDANCE"
+    DETERMINISTIC_PATCH = "DETERMINISTIC_PATCH"
+    VALIDATED_PATCH = "VALIDATED_PATCH"
+    HUMAN_APPROVED = "HUMAN_APPROVED"
+
+
+@dataclass(frozen=True)
+class Witness:
+    """A machine-checkable reason to believe the finding — not prose.
+
+    ``authority`` is WHERE the fact was read (a URL, a file:line, a registry name);
+    ``observed`` is WHAT it said ("404", "version 2.31.0 is not in the surface").
+    A finding with no witness can never be PROVEN and can never block.
+    """
+    kind: str          # registry | osv | source_span | package_manifest | lockfile | action_ref | oci_ref | wheel_signature
+    authority: str
+    observed: str
+    digest: str = ""   # sha256 of the artefact the claim rests on, when it has content
 
 
 @dataclass(frozen=True)
@@ -157,6 +229,35 @@ class Finding:
     # Content-derived identity, stable across scans and across line moves. Used to
     # group duplicates and to avoid re-posting the same PR comment.
     fingerprint: str = ""
+    # --- the 6-axis schema (RULE_VERSION 3.0). Orthogonal on purpose: what the claim
+    # rests on (tier/evidence), whether it was checked (verification), whether this
+    # change caused it (introduced), and what analysis produced it (context_engine).
+    tier: VerificationTier = VerificationTier.HEURISTIC
+    evidence_strength: EvidenceStrength = EvidenceStrength.HEURISTIC
+    verification_state: VerificationState = VerificationState.NOT_RUN
+    introduced_state: IntroducedState = IntroducedState.UNKNOWN
+    # The substrate that produced the claim: "ast_or_manifest_parser", "token_format",
+    # "wheel_ast", "sarif_external", or "" when the rule did not say. Only a substrate
+    # that reads structure (never a bare diff regex) may reach PROVEN.
+    context_engine: str = ""
+    witness: Optional[Witness] = None
+    # Reasons the claim might not hold, and things it does not cover. Empty means
+    # "none stated", never "none exist".
+    counterevidence: List[str] = field(default_factory=list)
+    limitations: List[str] = field(default_factory=list)
+    # Which engine produced it: "sqg" for the built-in rules, otherwise a SARIF tool name.
+    source_engine: str = "sqg"
+    # Per-OCCURRENCE identity (fingerprint + position). Two identical snippets on ten
+    # lines share a fingerprint — deliberately, so a PR comment is not re-posted — but
+    # they must never share a UI card (scan #42: 7 cards, one line).
+    occurrence_id: str = ""
+    # Root-cause grouping key, locale-normalized by app.grouping when groups are built.
+    group_key: str = ""
+    # The input SHAPE this decision was made on (e.g. "cargo_workspace_inherited",
+    # "npm_semver", "requirements_pin"). Calibration is stratified by it because a
+    # rule can be precise on one shape and useless on another. "" means the rule did
+    # not classify it; calibration then falls back to that rule's pooled record.
+    input_class: str = ""
 
 
 def compute_fingerprint(finding: "Finding") -> str:
@@ -187,6 +288,58 @@ def finalize(findings: List["Finding"]) -> List["Finding"]:
         # Always recompute after redaction: a fingerprint/hash minted from raw source
         # must never become a persisted derivative of the credential.
         finding.fingerprint = compute_fingerprint(finding)
+        finding.occurrence_id = compute_occurrence_id(finding)
         snippet = (finding.evidence.snippet or "").encode("utf-8", errors="replace")
         finding.evidence_hash = hashlib.sha256(snippet).hexdigest()[:16]
+        _derive_axes(finding)
     return findings
+
+
+# Substrates that may reach PROVEN. All of them read STRUCTURE — a manifest parser, a
+# wheel's own symbol table, or a provider token's published format. A bare diff regex
+# is deliberately absent: it is the "inference, not parsing" defect that made scan #42
+# wrong, and no amount of confidence makes an inference checkable.
+PROVABLE_CONTEXT_ENGINES = frozenset(
+    {"ast_or_manifest_parser", "wheel_ast", "token_format"}
+)
+
+
+def _derive_axes(finding: "Finding") -> None:
+    """Fill the 6-axis fields from what the finding actually carries.
+
+    Derived in ONE place, from properties, so no rule can forget a field and no
+    hand-kept per-rule list can drift (Kee Gate D). The invariant that matters:
+    **PROVEN requires a witness.** A finding whose detector is certain but which
+    cannot show a third party what it observed stays HEURISTIC and cannot block.
+    """
+    if finding.source_engine != "sqg":
+        finding.tier = VerificationTier.EXTERNAL_ADVISORY
+        finding.evidence_strength = EvidenceStrength.INSUFFICIENT
+        return
+    if finding.context_engine not in PROVABLE_CONTEXT_ENGINES:
+        finding.tier = VerificationTier.HEURISTIC
+        finding.evidence_strength = EvidenceStrength.HEURISTIC
+        return
+    if finding.witness is not None:
+        finding.tier = VerificationTier.PROVEN
+        finding.evidence_strength = EvidenceStrength.DIRECT
+        finding.verification_state = (
+            finding.verification_state
+            if finding.verification_state is not VerificationState.NOT_RUN
+            else VerificationState.VERIFIED
+        )
+        return
+    finding.tier = VerificationTier.HEURISTIC
+    finding.evidence_strength = EvidenceStrength.HEURISTIC
+
+
+def compute_occurrence_id(finding: "Finding") -> str:
+    """Per-occurrence identity: the fingerprint plus where it is.
+
+    The fingerprint is deliberately line-independent (so a moved line is not a new
+    PR comment). That makes it WRONG as a UI key: seven identical snippets on seven
+    lines share one fingerprint, and scan #42's dashboard rendered seven identical
+    cards for line 2227. Identity is fingerprint + file + line.
+    """
+    basis = f"{finding.fingerprint}:{finding.file_path}:{finding.line_start}"
+    return hashlib.sha256(basis.encode("utf-8", errors="replace")).hexdigest()[:16]

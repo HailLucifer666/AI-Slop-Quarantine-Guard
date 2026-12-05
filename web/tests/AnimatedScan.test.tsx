@@ -32,7 +32,9 @@ describe("AnimatedScan — queued and phase honesty", () => {
 
   it("analyzer phases keep the step/total caption", () => {
     render(<AnimatedScan status="running" progress={analyzerProgress} startedAt={new Date().toISOString()} active />)
-    expect(screen.getByText("Leaked secrets · 3/8")).toBeTruthy()
+    // index = completed analyzers, so two finished reads "2/8" (it used to be 3/8
+    // because the payload carried the dispatch slot and the UI added one).
+    expect(screen.getByText("Leaked secrets · 2/8")).toBeTruthy()
   })
 
   it("a running scan with a quiet heartbeat says so", () => {

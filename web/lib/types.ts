@@ -36,11 +36,40 @@ export interface Remediation {
   applicable: boolean
 }
 
+/** How strong the CLAIM is, orthogonal to confidence (which says how sure). Only a
+ * PROVEN finding carries a witness a third party can re-check, and only PROVEN may
+ * block. Absent on rows stored before RULE_VERSION 3.0 — treat undefined as heuristic. */
+export type VerificationTier = "PROVEN" | "HEURISTIC" | "EXTERNAL_ADVISORY"
+
+/** A machine-checkable reason to believe a finding: WHERE the fact was read, and
+ * WHAT it said. Only present on proven findings. */
+export interface Witness {
+  kind: string
+  authority: string
+  observed: string
+  digest: string
+}
+
 export interface Finding {
   rule_id: string
   category: string
   confidence: Confidence
   block_eligible: boolean
+  /** 3.0 axes. Optional: findings stored before they shipped render as heuristic. */
+  tier?: VerificationTier
+  evidence_strength?: string
+  verification_state?: string
+  introduced_state?: string
+  context_engine?: string
+  source_engine?: string
+  witness?: Witness | null
+  counterevidence?: string[]
+  limitations?: string[]
+  /** Per-occurrence identity (fingerprint + position). Two identical snippets on ten
+   * lines share a fingerprint but never an occurrence id. */
+  occurrence_id?: string
+  group_key?: string
+  input_class?: string
   file_path: string
   line_start: number
   line_end: number
@@ -185,7 +214,7 @@ export interface Analytics {
  * null until the file set is known. */
 export interface ScanProgress {
   phase: string // cloning | reading | dependencies | placeholders | secrets | vulnerabilities | sast | licenses | typosquat | simplify | reporting
-  index: number // 0..total
+  index: number // completed analyzer count, 1..total (0 during pre-analyzer phases)
   total: number // 0 for the pre-analyzer phases
   findings_so_far: number
   files_total: number | null

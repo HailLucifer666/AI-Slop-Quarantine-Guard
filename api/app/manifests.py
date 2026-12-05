@@ -9,6 +9,7 @@ them would be a false positive.
 import json
 import re
 import tomllib
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from app.pinned import (
@@ -144,14 +145,20 @@ def parse_pyproject_toml(content: str) -> List[str]:
     return names
 
 
-def parse_package_json(content: str) -> Dict[str, str]:
-    """Extract {name: version} across all dependency sections of a package.json."""
+def _package_json_entries(content: str) -> List[Tuple[str, str, str]]:
+    """[(registry name, the key this file writes, version)] across dependency sections.
+
+    The two names differ for an ``npm:`` alias (``"ts-next": "npm:typescript-next@1"``):
+    the registry answers for ``typescript-next``, the file writes ``ts-next``. A line
+    anchor must use the written key and a registry query must use the target — one
+    function so the two views cannot drift.
+    """
     data = json.loads(content)
     sections = (
         "dependencies", "devDependencies",
         "optionalDependencies", "peerDependencies",
     )
-    deps: Dict[str, str] = {}
+    entries: List[Tuple[str, str, str]] = []
     for section in sections:
         block = data.get(section)
         if isinstance(block, dict):
@@ -161,26 +168,190 @@ def parse_package_json(content: str) -> Dict[str, str]:
                 resolved = _registry_dep(name, version)
                 if resolved is None:
                     continue  # a spec form we cannot resolve — never guess a name
-                deps[resolved[0]] = resolved[1]
-    return deps
+                entries.append((resolved[0], name, resolved[1]))
+    return entries
+
+
+def parse_package_json(content: str) -> Dict[str, str]:
+    """Extract {registry name: version} across all dependency sections."""
+    return {registry: version for registry, _local, version in _package_json_entries(content)}
+
+
+def package_json_local_keys(content: str) -> Dict[str, str]:
+    """{registry name: the key this package.json writes} — the anchor for SQG001."""
+    return {registry: local for registry, local, _version in _package_json_entries(content)}
+
+
+# The dependency tables cargo actually installs from. `[features]`, `[patch]` and
+# `[replace]` are deliberately absent: a feature maps a NAME to other flags
+# (`ts = ["opencode-plugin/ts"]` enables a feature, it declares no dependency),
+# and patch/replace name override SOURCES. Reading any of them as dependencies is
+# what made scan #42 (anomalyco/opencode, 2026-12-02) call the repo's own crates
+# "hallucinated packages" — twice with the finding anchored on a `[features]` line.
+_CARGO_DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+@dataclass(frozen=True)
+class CargoDependency:
+    """One dependency a Cargo manifest installs from a registry (or inherits).
+
+    ``name`` is the name the REGISTRY answers for. ``package = "other"`` renames a
+    dependency locally, and the registry has never heard of the local alias — the
+    same trap npm's ``npm:`` alias carried (scan #38).
+
+    ``local_key`` is the key THIS file writes, which is the only correct anchor for
+    a line number: the registry name may appear elsewhere in the file (inside a
+    feature value, a comment) where it declares nothing.
+    """
+    name: str
+    local_key: str
+    version: str
+    section: str
+
+
+@dataclass(frozen=True)
+class CargoManifest:
+    """Parsed Cargo dependencies plus what could not be resolved.
+
+    ``unresolved_inherited`` names dependencies declared ``workspace = true`` whose
+    real spec lives in a workspace root this parse could not see. They are NOT
+    guessed at: the caller turns each into a coverage gap (Kee class 4d — refuse
+    the unreadable, never skip it silently).
+    """
+    dependencies: List[CargoDependency]
+    unresolved_inherited: List[str]
+
+
+def _cargo_dep_tables(data: dict) -> List[tuple[str, dict]]:
+    """Every dependency table in the file, in a stable order."""
+    tables: List[tuple[str, dict]] = []
+    for section in _CARGO_DEP_SECTIONS:
+        block = data.get(section)
+        if isinstance(block, dict):
+            tables.append((section, block))
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        block = workspace.get("dependencies")
+        if isinstance(block, dict):
+            tables.append(("workspace.dependencies", block))
+    target = data.get("target")
+    if isinstance(target, dict):
+        for cfg, sub in target.items():
+            if not isinstance(sub, dict):
+                continue
+            for section in _CARGO_DEP_SECTIONS:
+                block = sub.get(section)
+                if isinstance(block, dict):
+                    tables.append((f"target.{cfg}.{section}", block))
+    return tables
+
+
+def _resolve_cargo_spec(name: str, spec: object, section: str) -> Optional[CargoDependency]:
+    """One dependency table entry → the registry-checkable dependency it declares.
+
+    Returns None only for forms a public registry cannot answer for: a table with
+    ``path``, ``git`` or ``url`` (local or VCS source), or a ``registry`` naming
+    something other than cargo's ``crates-io`` (a named registry may be private, so a
+    public 404 would prove nothing about it).
+
+    A table with no ``version`` key (``foo = { features = [] }``) IS returned, with an
+    empty version: the NAME is still a real registry question, and the caller checks
+    existence, not the version. An empty version is not a guess — it is the absence of
+    a claim about which version.
+    """
+    if not isinstance(spec, dict):
+        return CargoDependency(name=name, local_key=name, version=str(spec), section=section)
+    if any(k in spec for k in ("path", "git", "url")):
+        return None
+    registry = spec.get("registry")
+    if registry is not None and registry != "crates-io":
+        # A named registry may be private, so a public 404 would prove nothing.
+        # `crates-io` is cargo's own name for the DEFAULT public registry, so a 404
+        # there IS meaningful and is checked.
+        return None
+    target = spec.get("package")
+    registry_name = target if isinstance(target, str) and target.strip() else name
+    return CargoDependency(
+        name=registry_name,
+        local_key=name,
+        version=str(spec.get("version", "")),
+        section=section,
+    )
+
+
+def parse_cargo_manifest(content: str, *, workspace_root: Optional[str] = None) -> CargoManifest:
+    """Parse a Cargo.toml into dependencies and explicit non-resolutions.
+
+    ``workspace_root`` is the repository's root Cargo.toml content, when the caller
+    has it. ``foo = { workspace = true }`` inherits its version AND its source from
+    the root's ``[workspace.dependencies]``, so the member file alone cannot say
+    whether ``foo`` is a published crate or a sibling path — resolving it is the
+    difference between a real check and a false accusation.
+    """
+    data = tomllib.loads(content)
+
+    root_declared: set[str] = set()
+    root_deps: Dict[str, CargoDependency] = {}
+    if workspace_root is not None:
+        try:
+            root_data = tomllib.loads(workspace_root)
+        except tomllib.TOMLDecodeError:
+            root_data = {}
+        root_workspace = root_data.get("workspace") if isinstance(root_data, dict) else None
+        root_block = root_workspace.get("dependencies") if isinstance(root_workspace, dict) else None
+        if isinstance(root_block, dict):
+            root_declared = set(root_block)
+            for key, spec in root_block.items():
+                resolved = _resolve_cargo_spec(key, spec, "workspace.dependencies")
+                if resolved is not None:
+                    root_deps[key] = resolved
+
+    dependencies: List[CargoDependency] = []
+    unresolved: List[str] = []
+    for section, block in _cargo_dep_tables(data):
+        for name, spec in block.items():
+            if isinstance(spec, dict) and spec.get("workspace") is True:
+                if name in root_declared:
+                    # The root owns the real spec. A root entry with path/git/
+                    # registry resolves to None and is a workspace member or a
+                    # private source — correctly absent from the claim set.
+                    inherited = root_deps.get(name)
+                    if inherited is not None:
+                        # Keep the MEMBER's key: that is the line this file writes,
+                        # and therefore the only honest anchor (a member may rename).
+                        dependencies.append(
+                            CargoDependency(
+                                name=inherited.name,
+                                local_key=name,
+                                version=inherited.version,
+                                section=inherited.section,
+                            )
+                        )
+                else:
+                    # No root seen, or the root does not declare it: the real spec
+                    # is unreadable from here. Refuse (coverage gap), never guess.
+                    unresolved.append(name)
+                continue
+            resolved = _resolve_cargo_spec(name, spec, section)
+            if resolved is not None:
+                dependencies.append(resolved)
+    return CargoManifest(dependencies=dependencies, unresolved_inherited=unresolved)
 
 
 def parse_cargo_toml(content: str) -> Dict[str, str]:
-    """Extract {crate: version} from Cargo dependency tables (skips path/git deps)."""
-    data = tomllib.loads(content)
-    deps: Dict[str, str] = {}
-    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-        block = data.get(section, {})
-        if not isinstance(block, dict):
-            continue
-        for name, spec in block.items():
-            if isinstance(spec, dict):
-                if any(k in spec for k in ("path", "git")):
-                    continue
-                deps[name] = str(spec.get("version", ""))
-            else:
-                deps[name] = str(spec)
-    return deps
+    """Extract {crate: version} from Cargo dependency tables.
+
+    The simple name→version view behind ``extract_dependency_names`` (used by
+    ``manifest_parse_error``'s validation and by the tests). SQG001 does NOT use it
+    for Cargo — it calls ``parse_cargo_manifest`` directly, which can resolve
+    ``workspace = true`` against the workspace root.
+
+    Inherited dependencies are absent here: their real spec is in another file, and a
+    version this file does not state would be an invention. See
+    ``parse_cargo_manifest`` for the full picture.
+    """
+    manifest = parse_cargo_manifest(content)
+    return {dep.name: dep.version for dep in manifest.dependencies}
 
 
 # pip directive that declares a non-public package index. Lives as its own line
@@ -229,12 +400,15 @@ def collect_workspace_names(files: Dict[str, str]) -> Dict[str, set[str]]:
     PyPI names are stored PEP 503-normalized (``normalize_pypi``), because the
     registry normalizes and both spellings of the repo's own name are common.
 
-    Coverage is ``package.json`` → npm and ``pyproject.toml`` → pypi.
-    Cargo/poetry workspaces are not collected: their internal dependencies are
-    path/git references, filtered before any registry lookup, so a name set
-    would never be consulted. ``workspaces``/``packages`` globs are likewise
-    not parsed: a glob can only point at directories that themselves carry a
-    manifest, and those manifests' names are already collected here.
+    Coverage is ``package.json`` → npm, ``pyproject.toml`` → pypi and
+    ``Cargo.toml`` → crates. Cargo was the omission that let scan #42 report
+    ``opencode-util``, ``opencode-api-types`` and ``opencode-plugin`` — three
+    crates declared by the repository's own ``[package].name`` — as packages that
+    do not exist. ``[tool.poetry].name`` is read for the same reason as
+    ``[project].name``: a Poetry project that declares its own name is not a
+    hallucinated dependency of itself. ``workspaces``/``packages`` globs are not
+    parsed: a glob can only point at directories that themselves carry a manifest,
+    and those manifests' names are already collected here.
 
     Malformed files are skipped: collection is best-effort and one broken
     manifest must not void the set (the registry check answers per-name anyway).
@@ -264,10 +438,31 @@ def collect_workspace_names(files: Dict[str, str]) -> Dict[str, set[str]]:
                 data = tomllib.loads(content)
             except tomllib.TOMLDecodeError:
                 continue
-            project = data.get("project") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                continue
+            project = data.get("project")
             name = project.get("name") if isinstance(project, dict) else None
+            if not (isinstance(name, str) and name.strip()):
+                # `tool` and `tool.poetry` are TOML-ordinary keys: either can legally be
+                # a string or an array, and `.get` on a string raises. This function is
+                # documented as skipping malformed files, and it runs outside any try in
+                # run_scan — an AttributeError here crashed the whole scan.
+                tool = data.get("tool")
+                poetry = tool.get("poetry") if isinstance(tool, dict) else None
+                name = poetry.get("name") if isinstance(poetry, dict) else None
             if isinstance(name, str) and name.strip():
                 declared.setdefault(ecosystem, set()).add(normalize_pypi(name))
+        elif base == "Cargo.toml":
+            # A workspace member declares its own crate name here; the registry has
+            # never heard of it, and that is not a hallucination (scan #42).
+            try:
+                data = tomllib.loads(content)
+            except tomllib.TOMLDecodeError:
+                continue
+            package = data.get("package") if isinstance(data, dict) else None
+            name = package.get("name") if isinstance(package, dict) else None
+            if isinstance(name, str) and name.strip():
+                declared.setdefault("crates", set()).add(name)
     return declared
 
 

@@ -7,10 +7,12 @@ Never block on UNKNOWN: a registry outage must not fail a PR.
 """
 
 import asyncio
+import os
 import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -148,3 +150,136 @@ async def registry_created_at(
             return _parse_iso(crate.get("created_at")) if isinstance(crate, dict) else None
         return None
     return None
+
+
+async def check_action_ref(
+    owner: str, repo: str, ref: str, client: Optional[httpx.AsyncClient] = None
+) -> Existence:
+    """Does a GitHub Action `owner/repo@ref` resolve? 404 is the only MISSING signal.
+
+    The distinction this function exists for: a 404 is a PROVEN fact a workflow can
+    block on; a 403 (rate limit), 401 (bad token), 5xx or timeout is UNKNOWN and must
+    stay silent. A 422 (malformed SHA) is also UNKNOWN — GitHub uses it for shapes
+    that are not a lookup miss, and calling that "does not exist" would be a false
+    PROVEN claim. An optional `GITHUB_TOKEN`/`GH_TOKEN` raises the rate limit; the
+    Action passes `github.token`, so no account is involved.
+    """
+    url = (
+        f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        f"/commits/{quote(ref, safe='')}"
+    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": _USER_AGENT,
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    owns_client = client is None
+    session = client or httpx.AsyncClient(timeout=_TIMEOUT)
+    try:
+        for attempt in range(_RETRIES + 1):
+            try:
+                response = await session.get(url, headers=headers)
+            except httpx.HTTPError:
+                if attempt < _RETRIES:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                return Existence.UNKNOWN
+            if response.status_code == 200:
+                return Existence.EXISTS
+            if response.status_code == 404:
+                return Existence.MISSING
+            if response.status_code in (403, 429, 500, 502, 503, 504) and attempt < _RETRIES:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            return Existence.UNKNOWN
+        return Existence.UNKNOWN
+    finally:
+        if owns_client:
+            await session.aclose()
+
+
+_DOCKER_MANIFEST_ACCEPT = (
+    "application/vnd.oci.image.index.v1+json,"
+    "application/vnd.docker.distribution.manifest.list.v2+json,"
+    "application/vnd.docker.distribution.manifest.v2+json,"
+    "application/vnd.oci.image.manifest.v1+json"
+)
+
+
+def _docker_hub_parts(repository: str) -> str:
+    """Docker Hub official images live under library/; users may write either form."""
+    return repository if "/" in repository else f"library/{repository}"
+
+
+async def verify_oci_tag(
+    registry: str,
+    repository: str,
+    tag: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Existence:
+    """Does `<registry>/<repository>:<tag>` exist? A zero-pull manifest HEAD.
+
+    Only Docker Hub is implemented: it is the one registry with an anonymous token
+    flow. Any other registry returns UNKNOWN — a PROVEN "does not exist" claim needs
+    an authority we can actually query, and a private registry's 401 is not a 404.
+
+    The answer is a manifest HEAD, never an image pull: no layer is downloaded and no
+    container code runs. 404 is MISSING; 401/403/429/5xx/timeout is UNKNOWN.
+    """
+    host = registry.lower()
+    if host in ("docker.io", "index.docker.io", "registry-1.docker.io", ""):
+        api = "https://registry-1.docker.io"
+        auth = "https://auth.docker.io/token"
+        service = "registry.docker.io"
+        repo = _docker_hub_parts(repository)
+    else:
+        return Existence.UNKNOWN
+
+    owns_client = client is None
+    session = client or httpx.AsyncClient(timeout=_TIMEOUT)
+    try:
+        try:
+            token_response = await session.get(
+                auth,
+                params={"service": service, "scope": f"repository:{repo}:pull"},
+                headers={"User-Agent": _USER_AGENT},
+            )
+            token = (
+                token_response.json().get("token")
+                if token_response.status_code == 200
+                else None
+            )
+        except (httpx.HTTPError, ValueError):
+            token = None
+        if not token:
+            return Existence.UNKNOWN
+
+        headers = {
+            "Accept": _DOCKER_MANIFEST_ACCEPT,
+            "Authorization": f"Bearer {token}",
+            "User-Agent": _USER_AGENT,
+        }
+        url = f"{api}/v2/{repo}/manifests/{quote(tag, safe='')}"
+        for attempt in range(_RETRIES + 1):
+            try:
+                response = await session.head(url, headers=headers)
+            except httpx.HTTPError:
+                if attempt < _RETRIES:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                return Existence.UNKNOWN
+            if response.status_code == 200:
+                return Existence.EXISTS
+            if response.status_code == 404:
+                return Existence.MISSING
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < _RETRIES:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            return Existence.UNKNOWN
+        return Existence.UNKNOWN
+    finally:
+        if owns_client:
+            await session.aclose()

@@ -1,0 +1,152 @@
+name: "AI Slop Quarantine Guard"
+description: >-
+  Diff-scoped, proof-carrying PR scan. Runs in seconds before your dependency
+  install, uploads SARIF to GitHub Code Scanning, and posts one grouped receipt
+  comment. No account, no dashboard, no SQG-hosted service: only the caller's
+  GITHUB_TOKEN is used.
+author: "AI Slop Quarantine Guard"
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  base:
+    description: >-
+      Git revision to diff against. Defaults to the pull request's base SHA.
+      For other events, pass it explicitly.
+    required: false
+    default: ""
+  head:
+    description: Git revision to analyze.
+    required: false
+    default: "HEAD"
+  profile:
+    description: >-
+      observe | pr_advisory | strict_ci | local_audit. Only strict_ci and
+      local_audit may BLOCK, and only when the committed calibration ledger
+      clears the Wilson 95% lower bound.
+    required: false
+    default: "pr_advisory"
+  python-version:
+    description: Python version used for the scan.
+    required: false
+    default: "3.12"
+  upload-sarif:
+    description: Upload the SARIF report to GitHub Code Scanning (needs security-events write).
+    required: false
+    default: "true"
+  comment:
+    description: Post or update the grouped PR receipt comment (needs pull-requests write).
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: CLEAN | FLAGGED | BLOCKED | UNVERIFIED | ERROR
+    value: ${{ steps.scan.outputs.verdict }}
+  exit-code:
+    description: The sqg exit contract value (0 clean, 1 policy failure, 2 unverified, 3 operational)
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install sqg
+      shell: bash
+      run: |
+        python -m pip install --disable-pip-version-check --no-input \
+          "$GITHUB_ACTION_PATH/api"
+
+    - name: Scan the change
+      id: scan
+      shell: bash
+      # The scan's own exit code is captured below. Failing this step here would
+      # skip the SARIF upload, the receipt, and the readable verdict.
+      continue-on-error: true
+      env:
+        SQG_BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        SQG_HEAD: ${{ inputs.head }}
+        SQG_PROFILE: ${{ inputs.profile }}
+      run: |
+        if [ -z "${SQG_BASE:-}" ]; then
+          echo "::error::sqg: no base revision. Pass the 'base' input or run on pull_request."
+          echo "exit-code=3" >> "$GITHUB_OUTPUT"
+          echo "verdict=ERROR" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # A PR diff needs the merge base, so the caller's checkout must have
+        # history: actions/checkout@v4 with fetch-depth: 0.
+        set +e
+        sqg pr --base "$SQG_BASE" --head "$SQG_HEAD" \
+          --profile "$SQG_PROFILE" \
+          --metrics "$GITHUB_ACTION_PATH/api/corpus/baseline_metrics.json" \
+          --format sarif --output sqg.sarif \
+          --receipt sqg-receipt.md \
+          --verdict-file sqg-verdict.json
+        code=$?
+        case "$code" in
+          0) verdict=CLEAN ;;
+          1) verdict=FLAGGED ;;
+          2) verdict=UNVERIFIED ;;
+          *) verdict=ERROR ;;
+        esac
+        # The exit code cannot distinguish BLOCKED from FLAGGED; the CLI's own
+        # verdict can. When the file exists it is authoritative.
+        if [ -f sqg-verdict.json ]; then
+          verdict=$(python -c "import json;print(json.load(open('sqg-verdict.json'))['verdict'])" 2>/dev/null || echo ERROR)
+          code=$(python -c "import json;print(json.load(open('sqg-verdict.json'))['exit_code'])" 2>/dev/null || echo 3)
+        fi
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        echo "sqg: $verdict (exit $code)"
+
+    - name: Upload SARIF
+      id: upload
+      if: inputs.upload-sarif == 'true' && hashFiles('sqg.sarif') != ''
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: sqg.sarif
+        category: sqg
+
+    - name: Warn if the SARIF upload failed
+      if: steps.upload.outcome == 'failure'
+      shell: bash
+      run: >-
+        echo "::warning::sqg: SARIF upload failed - is 'security-events: write'
+        granted to this job? The scan result is unaffected."
+
+    - name: Post or update the PR receipt
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SQG_REPO: ${{ github.repository }}
+        SQG_PR: ${{ github.event.pull_request.number }}
+      run: |
+        [ -f sqg-receipt.md ] || exit 0
+        existing=$(gh api "repos/$SQG_REPO/issues/$SQG_PR/comments" --paginate \
+          --jq '.[] | select(.body | contains("<!-- sqg-receipt -->")) | .id' | head -n1)
+        if [ -n "$existing" ]; then
+          gh api -X PATCH "repos/$SQG_REPO/issues/comments/$existing" -F body=@sqg-receipt.md
+        else
+          gh api -X POST "repos/$SQG_REPO/issues/$SQG_PR/comments" -F body=@sqg-receipt.md
+        fi
+
+    - name: Enforce the exit contract
+      shell: bash
+      env:
+        SQG_EXIT: ${{ steps.scan.outputs.exit-code }}
+      run: |
+        case "${SQG_EXIT:-3}" in
+          0) echo "sqg: CLEAN"; exit 0 ;;
+          1) echo "::error::sqg: policy failure (FLAGGED/BLOCKED); see the SARIF results"; exit 1 ;;
+          2) echo "::warning::sqg: UNVERIFIED - the run could not reach a conclusion"; exit 0 ;;
+          *) echo "::error::sqg: operational failure (exit ${SQG_EXIT:-3})"; exit 1 ;;
+        esac

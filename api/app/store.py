@@ -10,17 +10,28 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 
 from app.analyzers.base import RULE_VERSION
-from app.coverage import is_coverage_conclusive, normalize_stored_analytics
-from app.db.models import AppSettings, AuditLog, Scan, WorkerHeartbeat
+from app.coverage import CAPABILITIES, is_coverage_conclusive, normalize_stored_analytics
+from app.db.models import (
+    AppSettings,
+    AuditLog,
+    FindingDismissal,
+    Scan,
+    WorkerHeartbeat,
+)
 from app.db.session import async_session
+from app.outbox import SCAN_COMPLETED_TOPIC, stage
+from app.tenants import set_session_tenant
 
 # Settings validation contract, shared with settings_router.
-# SQG008 is absent on purpose: it is specified (AI-scratchpad detection) but not built,
-# so accepting it in blocked_rules would let a user configure a check that never runs.
-RULE_IDS = {"SQG001", "SQG002", "SQG003", "SQG004", "SQG005", "SQG006", "SQG007", "SQG009"}
+# DERIVED from `coverage.CAPABILITIES`, not hand-kept: the literal list that used to
+# live here named the eight rules that existed when it was written, so SQG010-SQG014
+# were rejected with "must be a subset of SQG001..SQG007" and a user could not
+# pre-configure them (independent review, 2026-12-04). SQG008 is absent from
+# CAPABILITIES on purpose (specified, not built), so it stays absent here too.
+RULE_IDS = frozenset(CAPABILITIES)
 RETENTION_CHOICES = {30, 90, 365}
 # Stamped onto every completed scan so a stored result records which revision of the
 # rule set produced it. Imported from analyzers.base so the two can never drift — the
@@ -72,10 +83,21 @@ async def record_event(action: str, details: dict) -> None:
         await session.commit()
 
 
-async def create_scan(source: str, ref: str) -> int:
-    """Insert a queued scan row and return its id."""
+async def create_scan(source: str, ref: str, tenant_id: Optional[int] = None) -> int:
+    """Insert a queued scan row and return its id.
+
+    ``tenant_id`` stays None in open (single-install) mode on purpose: attributing an
+    anonymous scan to a real customer would be a lie the quota and RLS layers then act
+    on.
+    """
     async with async_session() as session:
-        scan = Scan(source=source, ref=ref, status="queued")
+        # The GUC must be set for the INSERT as well as for a SELECT: a PostgreSQL
+        # RLS policy with a WITH CHECK rejects a row whose tenant does not match
+        # `current_setting('app.tenant_id')`. Writing the correct tenant_id into the
+        # row is not the same thing, and the difference only shows on Postgres.
+        if tenant_id is not None:
+            await set_session_tenant(session, tenant_id)
+        scan = Scan(source=source, ref=ref, status="queued", tenant_id=tenant_id)
         session.add(scan)
         await session.flush()  # assigns scan.id without closing the transaction
         _audit(session, "scan.created", {"scan_id": scan.id, "source": source, "ref": ref})
@@ -255,6 +277,13 @@ async def complete_scan(scan_id: int, result: dict) -> None:
         if scan is None:
             logger.warning("complete_scan: scan_id=%s not found, result dropped", scan_id)
             return
+        # NOTE: the tenant cannot be scoped HERE, and that is not an oversight. This
+        # method must READ the row to learn which tenant it belongs to, so a session
+        # that cannot see across tenants returns None and the result is dropped
+        # silently. The worker therefore runs as a role that can cross tenants
+        # (`BYPASSRLS`), which `tenants.assert_worker_can_cross_tenants` refuses to
+        # start without on PostgreSQL. Setting the GUC after the read would be a
+        # no-op on the read that mattered.
         scan.status = "completed"
         scan.files_scanned = analytics.get("files_scanned", 0)
         scan.files_skipped = analytics.get("files_skipped", 0)
@@ -289,12 +318,101 @@ async def complete_scan(scan_id: int, result: dict) -> None:
                 "would_block": would_block,
                 "note": "shadow only — no block was applied",
             })
+        # Wave 4: normalize the findings into their own table in the SAME transaction,
+        # so a completed scan can be queried by rule without parsing a JSON blob, and
+        # so the two representations can never disagree about what the scan found.
+        await _persist_scan_findings(
+            session, scan_id, scan.tenant_id, result.get("findings", [])
+        )
+        # The outbox row is staged in THIS transaction, before the commit. That is the
+        # whole point of the outbox: if the process dies after the commit, the intent
+        # to notify is already durable, and the dispatcher sends it on the next pass.
+        # Staging it after the commit would be the fire-and-forget write the outbox
+        # exists to replace.
+        await stage(
+            session,
+            SCAN_COMPLETED_TOPIC,
+            {
+                "scan_id": scan_id,
+                "status": "completed",
+                "total_findings": analytics.get("total_findings", 0),
+                "block_eligible": analytics.get("block_eligible", 0),
+                "would_block": would_block,
+                "files_scanned": scan.files_scanned,
+                "completed_at": _iso_utc(scan.completed_at),
+            },
+            tenant_id=scan.tenant_id,
+        )
         await session.commit()
 
 
-async def fail_scan(scan_id: int, reason: str) -> None:
-    """Mark a scan failed with a human-readable reason (never a silent drop)."""
+async def _persist_scan_findings(session, scan_id: int, tenant_id, findings) -> None:
+    """Upsert one row per finding. Idempotent on (scan_id, occurrence_id).
+
+    A re-run of ``complete_scan`` (a retried job) must not duplicate rows, so an
+    existing occurrence is skipped rather than inserted again. Rows that the NEW result
+    no longer contains are deleted in the same transaction: skipping alone left a stale
+    row beside a replaced JSON blob — a URL scan re-cloning a moved branch produces a
+    different finding set — so the two representations COULD disagree, contrary to what
+    this function's caller claims (independent review, 2026-12-04).
+    """
+    from app.db.models import ScanFinding
+
+    if not isinstance(findings, list):
+        return
+    existing = set(
+        (
+            await session.execute(
+                select(ScanFinding.occurrence_id).where(ScanFinding.scan_id == scan_id)
+            )
+        ).scalars()
+    )
+    kept: set = set()
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        occurrence = str(finding.get("occurrence_id") or finding.get("fingerprint") or "")
+        if not occurrence:
+            continue
+        kept.add(occurrence[:32])
+        if occurrence in existing:
+            continue
+        session.add(ScanFinding(
+            scan_id=scan_id,
+            tenant_id=tenant_id,
+            occurrence_id=occurrence[:32],
+            fingerprint=str(finding.get("fingerprint") or "")[:64],
+            rule_id=str(finding.get("rule_id") or "")[:16],
+            category=str(finding.get("category") or "")[:32],
+            input_class=str(finding.get("input_class") or "")[:80],
+            tier=str(finding.get("tier") or "HEURISTIC")[:24],
+            confidence=str(finding.get("confidence") or "MEDIUM")[:16],
+            file_path=str(finding.get("file_path") or "")[:1024],
+            line_start=int(finding.get("line_start") or 1),
+        ))
+        existing.add(occurrence)
+    stale = existing - kept
+    if stale:
+        await session.execute(
+            delete(ScanFinding).where(
+                ScanFinding.scan_id == scan_id,
+                ScanFinding.occurrence_id.in_(sorted(stale)),
+            )
+        )
+
+
+async def fail_scan(scan_id: int, reason: str, tenant_id: Optional[int] = None) -> None:
+    """Mark a scan failed with a human-readable reason (never a silent drop).
+
+    ``tenant_id`` matters on PostgreSQL: without the GUC the fail-closed policy hides
+    the row, `session.get` returns None, and this function logs "failure reason
+    dropped" while the caller tells the user the scan WAS recorded as failed. The row
+    then stays "queued" forever. A caller that knows the tenant must pass it
+    (independent review, 2026-12-04).
+    """
     async with async_session() as session:
+        if tenant_id is not None:
+            await set_session_tenant(session, tenant_id)
         scan = await session.get(Scan, scan_id)
         if scan is None:
             logger.warning("fail_scan: scan_id=%s not found, failure reason dropped: %s", scan_id, reason[:200])
@@ -358,51 +476,95 @@ def _row_to_dict(scan: Scan, *, include_findings: bool = False) -> dict:
     return data
 
 
-async def get_scan(scan_id: int) -> Optional[dict]:
-    """Full scan detail (incl. findings) for GET /api/scans/{id}; None if missing."""
+async def _scope_to_tenant(session, statement, tenant_id: Optional[int]):
+    """Apply the tenant to the TRANSACTION and to the STATEMENT.
+
+    Both are needed and neither is redundant:
+
+    * ``set_session_tenant`` is what PostgreSQL row-level security reads
+      (``current_setting('app.tenant_id')``). Without it the policy is fail-closed and
+      a tenant-scoped query returns ZERO rows — the failure that made this wiring land.
+      It is a no-op on SQLite, which has no RLS.
+    * ``Scan.tenant_id == tenant_id`` is the filter SQLite can enforce, and on Postgres
+      it is the second, independent predicate — so a missing GUC hides rows rather than
+      exposing them.
+
+    ``tenant_id is None`` means single-install mode and adds NO predicate: it must never
+    become ``or tenant_id is NULL``, which would hand a tenant every anonymous row.
+    """
+    if tenant_id is None:
+        return statement
+    await set_session_tenant(session, tenant_id)
+    return statement.where(Scan.tenant_id == tenant_id)
+
+
+async def get_scan(scan_id: int, tenant_id: Optional[int] = None) -> Optional[dict]:
+    """Full scan detail (incl. findings) for GET /api/scans/{id}; None if missing.
+
+    With a tenant, another tenant's scan is "missing" rather than forbidden: the
+    difference between 404 and 403 is itself an existence oracle.
+    """
     async with async_session() as session:
-        scan = await session.get(Scan, scan_id)
+        statement = await _scope_to_tenant(
+            session, select(Scan).where(Scan.id == scan_id), tenant_id
+        )
+        scan = (await session.execute(statement)).scalars().first()
         if scan is None:
             return None
         data = _row_to_dict(scan, include_findings=True)
         if scan.status == "queued":
             # Queue context for the dashboard: how many queued scans precede this one.
             # 0 = next up. A RUNNING scan is not queued and counts for nobody.
-            data["queue_position"] = await _queued_ahead(session, scan_id)
+            data["queue_position"] = await _queued_ahead(
+                session, scan_id, tenant_id=tenant_id
+            )
         return data
 
 
-async def _queued_ahead(session, scan_id: int) -> int:
+async def _queued_ahead(session, scan_id: int, tenant_id: Optional[int] = None) -> int:
     """Count queued scans with a smaller id — FIFO, because enqueue follows
     create_scan and ids are assigned at creation. The count self-corrects on every
     poll; if orphan-requeue ever returns jobs out of id order, the position is
     advisory UI information, not a guarantee (the Redis LPOS order is the truth the
-    worker consumes — this number is what a human reads)."""
-    result = await session.execute(
+    worker consumes — this number is what a human reads).
+
+    Tenant-scoped like the row it describes: a queue position counted across every
+    tenant would disclose how busy somebody else's install is.
+    """
+    statement = (
         select(func.count())
         .select_from(Scan)
         .where(Scan.status == "queued", Scan.id < scan_id)
     )
+    statement = await _scope_to_tenant(session, statement, tenant_id)
+    result = await session.execute(statement)
     return int(result.scalar_one())
 
 
-
-async def list_scans(limit: int = 50, offset: int = 0) -> list[dict]:
+async def list_scans(
+    limit: int = 50, offset: int = 0, tenant_id: Optional[int] = None
+) -> list[dict]:
     """Most-recent scans first (summary only, no findings) for the dashboard list."""
     async with async_session() as session:
-        rows = (
-            await session.execute(
-                select(Scan).order_by(Scan.id.desc()).limit(limit).offset(offset)
-            )
-        ).scalars().all()
+        statement = await _scope_to_tenant(
+            session, select(Scan).order_by(Scan.id.desc()).limit(limit).offset(offset),
+            tenant_id,
+        )
+        rows = (await session.execute(statement)).scalars().all()
         return [_row_to_dict(row) for row in rows]
 
 
-async def count_scans() -> int:
-    """Total scan count (all statuses) — pagination metadata for the scans list."""
+async def count_scans(tenant_id: Optional[int] = None) -> int:
+    """Total scan count (all statuses) — pagination metadata for the scans list.
+
+    Scoped with the list it describes. An unscoped total beside a scoped list would
+    leak another tenant's volume, and would report a "has_more" that never comes.
+    """
     async with async_session() as session:
-        result = await session.execute(select(func.count()).select_from(Scan))
-        return result.scalar_one()
+        statement = await _scope_to_tenant(
+            session, select(func.count()).select_from(Scan), tenant_id
+        )
+        return (await session.execute(statement)).scalar_one()
 
 
 # Cap how many completed scans a summary rolls up over. Analytics are stored as a
@@ -412,7 +574,9 @@ async def count_scans() -> int:
 SUMMARY_SCAN_CAP = 2000
 
 
-async def summarize_scans(since: Optional[datetime] = None) -> dict:
+async def summarize_scans(
+    since: Optional[datetime] = None, tenant_id: Optional[int] = None
+) -> dict:
     """Cross-scan rollup for the dashboard overview: clean-pass-rate, totals,
     by-rule, top-files — computed server-side instead of the client re-deriving
     it from a capped scan list on every poll."""
@@ -420,7 +584,9 @@ async def summarize_scans(since: Optional[datetime] = None) -> dict:
         query = select(Scan).where(Scan.status == "completed")
         if since is not None:
             query = query.where(Scan.created_at >= since)
-        query = query.order_by(Scan.id.desc()).limit(SUMMARY_SCAN_CAP)
+        query = await _scope_to_tenant(
+            session, query.order_by(Scan.id.desc()).limit(SUMMARY_SCAN_CAP), tenant_id
+        )
         rows = (await session.execute(query)).scalars().all()
 
     total_findings = 0
@@ -532,3 +698,152 @@ async def update_settings(patch: dict) -> dict:
         await session.commit()
         await session.refresh(row)
         return _settings_to_dict(row)
+
+
+# --- finding dismissals (Wave 3C) -------------------------------------------------
+#
+# A dismissal is a user's claim; an adjudication is a verdict. Every write here is
+# audited, and `adjudicate_dismissal` refuses to move a row out of `pending` twice so
+# one verdict cannot be quietly rewritten into another.
+
+def _dismissal_to_dict(row) -> dict:
+    return {
+        "id": row.id,
+        "scan_id": row.scan_id,
+        "fingerprint": row.fingerprint,
+        "rule_id": row.rule_id,
+        "input_class": row.input_class,
+        "reason_code": row.reason_code,
+        "actor": row.actor,
+        "note": row.note,
+        "created_at": _iso_utc(row.created_at),
+        "adjudication_status": row.adjudication_status,
+        "adjudicator": row.adjudicator,
+        "adjudicated_at": _iso_utc(row.adjudicated_at),
+        "adjudication_note": row.adjudication_note,
+    }
+
+
+async def create_dismissal(
+    scan_id: int,
+    fingerprint: str,
+    reason_code: str,
+    *,
+    actor: str = "anonymous",
+    note: Optional[str] = None,
+    rule_id: Optional[str] = None,
+    input_class: Optional[str] = None,
+) -> dict:
+    """Record a dismissal. Idempotent per (scan, fingerprint, actor).
+
+    A retried POST must not create a second row and must not reset an adjudicated one.
+    """
+    async with async_session() as session:
+        existing = (
+            await session.execute(
+                select(FindingDismissal).where(
+                    and_(
+                        FindingDismissal.scan_id == scan_id,
+                        FindingDismissal.fingerprint == fingerprint,
+                    )
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            return _dismissal_to_dict(existing)
+        row = FindingDismissal(
+            scan_id=scan_id, fingerprint=fingerprint, reason_code=reason_code,
+            actor=actor, note=note, rule_id=rule_id, input_class=input_class,
+            adjudication_status="pending",
+        )
+        session.add(row)
+        await session.flush()
+        _audit(session, "finding.dismissed", {
+            "scan_id": scan_id, "fingerprint": fingerprint,
+            "reason_code": reason_code, "actor": actor, "rule_id": rule_id,
+        })
+        await session.commit()
+        await session.refresh(row)
+        return _dismissal_to_dict(row)
+
+
+async def get_dismissal(dismissal_id: int) -> Optional[dict]:
+    async with async_session() as session:
+        row = await session.get(FindingDismissal, dismissal_id)
+        return _dismissal_to_dict(row) if row is not None else None
+
+
+async def list_dismissals(
+    *, scan_id: Optional[int] = None, status: Optional[str] = None, limit: int = 200
+) -> list[dict]:
+    async with async_session() as session:
+        statement = select(FindingDismissal).order_by(FindingDismissal.id.desc())
+        if scan_id is not None:
+            statement = statement.where(FindingDismissal.scan_id == scan_id)
+        if status is not None:
+            statement = statement.where(FindingDismissal.adjudication_status == status)
+        rows = (await session.execute(statement.limit(limit))).scalars().all()
+        return [_dismissal_to_dict(row) for row in rows]
+
+
+async def adjudicate_dismissal(
+    dismissal_id: int, status: str, *, adjudicator: str, note: Optional[str] = None
+) -> Optional[dict]:
+    """Set the verdict on a pending dismissal. Returns None if it does not exist.
+
+    Raises ValueError when the row is not `pending` or the status is not a verdict:
+    the adapter layer turns that into a 409/422. Re-adjudication is refused because a
+    second verdict on the same evidence would let an audit trail say two things.
+    """
+    from app.dismissals import ADJUDICATION_VERDICTS
+
+    if status not in ADJUDICATION_VERDICTS:
+        raise ValueError(f"not an adjudication verdict: {status!r}")
+    async with async_session() as session:
+        row = await session.get(FindingDismissal, dismissal_id)
+        if row is None:
+            return None
+        if row.adjudication_status != "pending":
+            raise ValueError(
+                f"dismissal {dismissal_id} is already {row.adjudication_status}"
+            )
+        row.adjudication_status = status
+        row.adjudicator = adjudicator
+        row.adjudicated_at = datetime.utcnow()
+        row.adjudication_note = note
+        _audit(session, "finding_dismissal.adjudicated", {
+            "dismissal_id": dismissal_id, "status": status,
+            "adjudicator": adjudicator, "rule_id": row.rule_id,
+        })
+        await session.commit()
+        await session.refresh(row)
+        return _dismissal_to_dict(row)
+
+
+async def dismissal_facts() -> list[dict]:
+    """Every dismissal's calibration-relevant fields, for `dismissals.recalibrate`."""
+    async with async_session() as session:
+        rows = (await session.execute(select(FindingDismissal))).scalars().all()
+        return [
+            {
+                "status": row.adjudication_status,
+                "rule_id": row.rule_id or "",
+                "input_class": row.input_class or "",
+                "fingerprint": row.fingerprint or "",
+            }
+            for row in rows
+        ]
+
+
+async def record_breaker_events(events) -> None:
+    """Audit every stratum that lost its licence to block.
+
+    A gate that quietly stops blocking is a security-relevant change, so it cannot be
+    visible only in a metrics file nobody reads.
+    """
+    if not events:
+        return
+    async with async_session() as session:
+        for event in events:
+            _audit(session, "calibration.blocking_disabled", event.to_detail())
+        await session.commit()

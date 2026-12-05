@@ -1,6 +1,7 @@
 """GitHub API client with httpx (Phase 2 + Phase 4)."""
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -264,3 +265,146 @@ async def update_check_run(
         # 429 / 5xx / unexpected → transient; back off and retry.
         await asyncio.sleep(0.5 * (attempt + 1))
     return False
+
+
+# --- bounded PR file bundle (Wave 1E) ---------------------------------------
+#
+# PR analysis used to run with NO file content: worker._run_pr_analysis passed no
+# "files" in its repo_context, so every analyzer fell back to the diff's own lines
+# and the coverage census was built from `{path: "" for path in files}` — which made
+# every touched manifest look UNPARSEABLE and forced those rules to PARTIAL. The
+# result was a PR report that could not see the file a line lived in, and a gate that
+# said "unverified" on ordinary PRs.
+#
+# This fetches a bounded, honest set: the changed files plus the ancestor manifests
+# that give them meaning. Anything not fetched is RECORDED, so the verdict can say
+# "unexamined" instead of guessing.
+
+PR_FETCH_MAX_FILES = 200
+PR_FETCH_MAX_BYTES = 10_000_000
+_PR_FETCH_CONCURRENCY = 8
+
+# Manifests whose meaning depends on a file the PR may not have touched: a nested
+# package.json's dependency is not new if the root .npmrc redirects it to a private
+# registry, and a Cargo member's dep is not a crate if the workspace root says path.
+ANCESTOR_MANIFEST_NAMES = (
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    ".npmrc",
+    ".yarnrc.yml",
+    # Lockfiles are the authority for INSTALLED versions, and a manifest alone only
+    # declares ranges. Without them a Python PR that touches one file and not its
+    # lockfile reads as "could not determine the version" for every rule that needs
+    # one — true but useless, because the answer was one directory up the whole time.
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+)
+
+
+@dataclass
+class PrFileBundle:
+    """What a PR analysis actually managed to read, and what it did not."""
+    files: dict[str, str] = field(default_factory=dict)
+    unread: list[str] = field(default_factory=list)
+
+    @property
+    def bytes_read(self) -> int:
+        return sum(len(content.encode("utf-8", errors="replace")) for content in self.files.values())
+
+
+def _ancestor_manifest_paths(path: str) -> list[str]:
+    """Every manifest on this path's ancestor chain, nearest last.
+
+    Derived from the path, not from a hand-kept list of directories: a PR can touch
+    any depth, and the anchor that matters is whatever manifest sits above it.
+    """
+    parts = path.replace("\\", "/").split("/")
+    candidates: list[str] = []
+    for depth in range(len(parts) - 1, -1, -1):
+        for name in ANCESTOR_MANIFEST_NAMES:
+            candidate = "/".join(parts[:depth] + [name])
+            candidates.append(candidate)
+    return candidates
+
+
+async def fetch_pr_file_bundle(
+    repo: str,
+    head_sha: str,
+    changed_paths: List[str],
+    token: str,
+    *,
+    max_files: int = PR_FETCH_MAX_FILES,
+    max_bytes: int = PR_FETCH_MAX_BYTES,
+    fetch_file=None,
+) -> PrFileBundle:
+    """Fetch changed files + ancestor manifests at ``head_sha``, bounded.
+
+    ``unread`` names only CHANGED paths that yielded no content or fell past a cap —
+    the files this PR is actually about. Ancestor manifests are supplementary: most
+    candidate paths do not exist in any given repository, so a missing one is
+    normal and recording it would bury the signal in noise. Their content, when
+    present, is what lets a nested manifest mean what it means.
+
+    ``fetch_file`` defaults to :func:`fetch_file_content` and is injectable so the
+    whole pipeline is testable without a network.
+    """
+    fetch = fetch_file or fetch_file_content
+
+    changed: list[str] = []
+    seen: set[str] = set()
+    for path in changed_paths:
+        normalized = path.replace("\\", "/")
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            changed.append(normalized)
+
+    ancestors: list[str] = []
+    for path in changed:
+        for candidate in _ancestor_manifest_paths(path):
+            if candidate not in seen:
+                seen.add(candidate)
+                ancestors.append(candidate)
+
+    bundle = PrFileBundle()
+    total_bytes = 0
+    semaphore = asyncio.Semaphore(_PR_FETCH_CONCURRENCY)
+
+    async def _one(path: str) -> tuple[str, Optional[str]]:
+        async with semaphore:
+            return path, await fetch(repo, path, head_sha, token)
+
+    def _store(path: str, content: Optional[str]) -> bool:
+        nonlocal total_bytes
+        if content is None:
+            return False
+        size = len(content.encode("utf-8", errors="replace"))
+        if total_bytes + size > max_bytes:
+            return False
+        total_bytes += size
+        bundle.files[path] = content
+        return True
+
+    # Changed files first — they are the point of the PR, and they get the budget.
+    to_fetch = changed[:max_files]
+    bundle.unread.extend(changed[max_files:])
+    for path, content in await asyncio.gather(*(_one(p) for p in to_fetch)):
+        if not _store(path, content):
+            bundle.unread.append(path)
+
+    # Ancestors next, best effort: a missing candidate is absent, not unread.
+    remaining = max(0, max_files - len(to_fetch))
+    for path, content in await asyncio.gather(*(_one(p) for p in ancestors[:remaining])):
+        _store(path, content)
+
+    return bundle

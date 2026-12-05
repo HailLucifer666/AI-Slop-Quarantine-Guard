@@ -1,0 +1,192 @@
+{
+  "generated_on": "2026-12-04",
+  "repos": [
+    {
+      "repo": "encode/httpx",
+      "commit": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+      "available": true,
+      "detail": "",
+      "online": {
+        "mode": "online",
+        "duration_ms": 10534,
+        "files_read": 115,
+        "files_total": 115,
+        "findings": 44,
+        "by_rule": {
+          "SQG002": 19,
+          "SQG003": 1,
+          "SQG004": 3,
+          "SQG006": 9,
+          "SQG009": 4,
+          "SQG010": 4,
+          "SQG013": 2,
+          "SQG014": 2
+        },
+        "rules_ran": 11,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG004",
+          "SQG011"
+        ],
+        "error": ""
+      },
+      "offline": {
+        "mode": "offline",
+        "duration_ms": 2959,
+        "files_read": 115,
+        "files_total": 115,
+        "findings": 60,
+        "by_rule": {
+          "SQG001": 19,
+          "SQG002": 19,
+          "SQG003": 1,
+          "SQG006": 9,
+          "SQG009": 4,
+          "SQG010": 4,
+          "SQG013": 2,
+          "SQG014": 2
+        },
+        "rules_ran": 9,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG004",
+          "SQG005",
+          "SQG010",
+          "SQG011"
+        ],
+        "error": ""
+      }
+    },
+    {
+      "repo": "pallets/flask",
+      "commit": "49943b5a94413a530761350f04e896f76e8d620e",
+      "available": true,
+      "detail": "",
+      "online": {
+        "mode": "online",
+        "duration_ms": 24348,
+        "files_read": 228,
+        "files_total": 228,
+        "findings": 51,
+        "by_rule": {
+          "SQG002": 8,
+          "SQG003": 11,
+          "SQG004": 7,
+          "SQG006": 3,
+          "SQG009": 5,
+          "SQG012": 1,
+          "SQG013": 8,
+          "SQG014": 8
+        },
+        "rules_ran": 8,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG006",
+          "SQG009",
+          "SQG011",
+          "SQG012",
+          "SQG014"
+        ],
+        "error": ""
+      },
+      "offline": {
+        "mode": "offline",
+        "duration_ms": 3528,
+        "files_read": 228,
+        "files_total": 228,
+        "findings": 74,
+        "by_rule": {
+          "SQG001": 30,
+          "SQG002": 8,
+          "SQG003": 11,
+          "SQG006": 3,
+          "SQG009": 5,
+          "SQG012": 1,
+          "SQG013": 8,
+          "SQG014": 8
+        },
+        "rules_ran": 5,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG004",
+          "SQG006",
+          "SQG005",
+          "SQG009",
+          "SQG010",
+          "SQG011",
+          "SQG012",
+          "SQG014"
+        ],
+        "error": ""
+      }
+    },
+    {
+      "repo": "tiangolo/sqlmodel",
+      "commit": "e5a260f87a657310586d2c1bb2942ed7dcd614e6",
+      "available": true,
+      "detail": "",
+      "online": {
+        "mode": "online",
+        "duration_ms": 96770,
+        "files_read": 457,
+        "files_total": 457,
+        "findings": 559,
+        "by_rule": {
+          "SQG002": 526,
+          "SQG003": 3,
+          "SQG004": 8,
+          "SQG006": 2,
+          "SQG009": 7,
+          "SQG010": 5,
+          "SQG013": 8
+        },
+        "rules_ran": 7,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG006",
+          "SQG009",
+          "SQG010",
+          "SQG011",
+          "SQG012",
+          "SQG014"
+        ],
+        "error": ""
+      },
+      "offline": {
+        "mode": "offline",
+        "duration_ms": 3413,
+        "files_read": 457,
+        "files_total": 457,
+        "findings": 554,
+        "by_rule": {
+          "SQG001": 3,
+          "SQG002": 526,
+          "SQG003": 3,
+          "SQG006": 2,
+          "SQG009": 7,
+          "SQG010": 5,
+          "SQG013": 8
+        },
+        "rules_ran": 5,
+        "rules_applicable": 13,
+        "dead": [],
+        "partial": [
+          "SQG004",
+          "SQG006",
+          "SQG005",
+          "SQG009",
+          "SQG010",
+          "SQG011",
+          "SQG012",
+          "SQG014"
+        ],
+        "error": ""
+      }
+    }
+  ]
+}

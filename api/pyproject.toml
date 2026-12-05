@@ -26,6 +26,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "tree-sitter>=0.23.0",
     "tree-sitter-language-pack>=0.6.0",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -33,14 +34,59 @@ dev = [
     "pytest>=7.4.3",
     "pytest-asyncio>=0.21.1",
     "ruff>=0.1.6",
+    # The SARIF exporter is validated against the real OASIS schema in tests.
+    # A hand-written "shape check" would validate our assumptions, not the spec.
+    "jsonschema>=4.21",
+    "types-PyYAML>=6.0",
 ]
+
+[project.scripts]
+sqg = "app.cli_entry:main"
+sqg-hook = "app.hook_entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `tests/fixtures` is the PROOF CORPUS — data the scanner reads, not tests. Two fixtures
+# are deliberately named `test_*.py` because the rules under test must recognise them as
+# test paths; collected as tests, one imports an SDK that is not installed and aborts the
+# entire run at collection time (measured 2026-12-04: exit 2, "1 error during collection",
+# while the targeted test files were green — the false-green shape again, this time
+# against our own suite). The defaults are repeated here because setting this option
+# replaces them.
+norecursedirs = [
+  "fixtures",
+  "*.egg",
+  ".*",
+  "_darcs",
+  "build",
+  "CVS",
+  "dist",
+  "node_modules",
+  "venv",
+  "{arch}",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py39"
+# `tests/fixtures/wheels` holds recorded SDK surfaces for SQG011 — and two of them are
+# invalid Python ON PURPOSE: one module does not parse (the "unreadable module" refusal
+# case) and one wildcard-imports its implementation (the "open surface" refusal case).
+# Linting them cannot help and cannot be waived per-rule, because a parse error is not a
+# rule. `tests/fixtures/proof_corpus` is NOT excluded: it is real Python and is linted.
+exclude = ["tests/fixtures/wheels"]
+
+[tool.ruff.lint.per-file-ignores]
+# The proof corpus is an INPUT, not shipped code: its whole job is to contain the defect
+# a rule must find. Linting it for the defect it exists to represent would either forbid
+# the fixture or force a suppression inside the scanned text. Scoped to this tree and to
+# one named rule, so a fixture that introduces a DIFFERENT lint problem still fails.
+"tests/fixtures/proof_corpus/**" = [
+  "E722",  # bare `except:` — the SQG014 positive fixture
+]
 
 [tool.mypy]
 # The SQLAlchemy mypy plugin makes Column(...) attributes type as their value

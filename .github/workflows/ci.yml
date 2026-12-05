@@ -4,7 +4,17 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop]
+    branches:
+      - main
+      - develop
+      # The frontier branch is STACKED on this one (`frontier → fix/local-p1-security →
+      # main`). Without this line the stacked PR gets NO checks at all: `pull_request`
+      # filters on the BASE branch, and a branch nobody lists is a PR that CI ignores
+      # silently — the "gate CI never invokes has never run" failure.
+      - fix/local-p1-security
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -29,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -49,12 +63,23 @@ jobs:
       ENVIRONMENT: development
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -e api[dev] pytest-cov==7.1.0
       - run: cd api && pytest --cov=app --cov-report=xml --cov-report=term-missing --cov-fail-under=80
+      # Decision-level accuracy, run as its own step so a corpus contradiction is a
+      # named failure rather than one assertion inside the suite. Every network
+      # boundary is replayed from committed facts, so this needs no credentials.
+      - name: Proof corpus — every declared decision
+        run: cd api && sqg corpus replay
+      # Precision regressions against the committed baseline. Cannot block (the
+      # strata are far below the Wilson-95 sample floor) but must not silently fall.
+      - name: Precision regressions against baseline
+        run: cd api && sqg scoreboard --strict
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -69,6 +94,8 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -90,6 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0 # gitleaks scans history; a shallow clone would miss it
       - name: Scan for committed secrets
         uses: gitleaks/gitleaks-action@v3
@@ -101,12 +129,14 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    needs: [lint, test, web, security]
+    needs: [lint, type-check, test, web, security]
     strategy:
       matrix:
         component: [api, web]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v7
         with:

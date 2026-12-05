@@ -121,7 +121,7 @@ def test_the_health_route_does_not_echo_the_redis_url(health_client, monkeypatch
 
 @pytest.mark.asyncio
 async def test_the_engine_probe_runs_off_the_event_loop(monkeypatch):
-    """availability() calls subprocess.run synchronously, up to five times.
+    """engines_payload() calls subprocess.run synchronously, up to five times.
 
     On the request path of an unauthenticated route, one hung engine binary stalls
     every other request this process is serving - a DoS that costs an attacker nothing.
@@ -131,7 +131,7 @@ async def test_the_engine_probe_runs_off_the_event_loop(monkeypatch):
     would pass whether or not the probe is offloaded (measured 2026-11-30 - that
     version of this test stayed green with the offload removed).
 
-    Probe, run 2026-11-30: replacing `await asyncio.to_thread(availability)` with a
+    Probe, run 2026-11-30: replacing `await asyncio.to_thread(engines_payload)` with a
     direct call fails this assertion.
     """
     loop_thread = threading.get_ident()
@@ -144,7 +144,7 @@ async def test_the_engine_probe_runs_off_the_event_loop(monkeypatch):
     async def fast_status():
         return {"reachable": True, "considered_alive": True, "error": None}
 
-    monkeypatch.setattr(health_router, "availability", fake_availability)
+    monkeypatch.setattr(health_router, "engines_payload", fake_availability)
     monkeypatch.setattr(health_router, "_database_status", fast_status)
     monkeypatch.setattr(health_router, "_redis_status", fast_status)
     monkeypatch.setattr(health_router, "_worker_status", fast_status)

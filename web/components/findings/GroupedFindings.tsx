@@ -106,7 +106,17 @@ export function GroupedFindings({
   if (!groups || groups.groups.length === 0) return null
 
   // Non-collapsed issues get the full finding card (advisories, remediation, evidence).
-  // The group payload carries only locations, so look the finding back up by fingerprint.
+  // The group payload carries only locations, so look the finding back up.
+  //
+  // By OCCURRENCE, not by fingerprint alone: a fingerprint is deliberately
+  // line-independent (so a moved line is not a new PR comment), which means seven
+  // identical snippets on seven lines share one. Looking up by fingerprint returned
+  // the LAST of them, so every card in the group rendered that one occurrence's line
+  // and details (scan #42, 2026-12-02). The composite key is the occurrence identity
+  // and it also works for rows stored before occurrence_id existed.
+  const byOccurrence = new Map(
+    findings.map((f) => [`${f.fingerprint}:${f.file_path}:${f.line_start}`, f]),
+  )
   const byFingerprint = new Map(findings.map((f) => [f.fingerprint, f]))
 
   return (
@@ -127,7 +137,9 @@ export function GroupedFindings({
         return (
           <div key={group.key} className="space-y-3">
             {group.occurrences.map((o, idx) => {
-              const finding = byFingerprint.get(o.fingerprint)
+              const finding =
+                byOccurrence.get(`${o.fingerprint}:${o.file_path}:${o.line_start}`) ??
+                byFingerprint.get(o.fingerprint)
               const occKey = `${o.fingerprint}:${o.file_path}:${o.line_start}:${idx}`
               return finding ? (
                 <FindingCard key={occKey} finding={finding} />

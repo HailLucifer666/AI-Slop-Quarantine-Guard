@@ -12,6 +12,9 @@ on:
 
 # Cancel a superseded run for the same PR — new pushes shouldn't pile up
 # concurrent LLM-driven scans burning the operator's API budget.
+permissions:
+  contents: read
+
 concurrency:
   group: strix-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -40,6 +43,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Cache pipx-installed Strix
         uses: actions/cache@v4

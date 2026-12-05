@@ -8,6 +8,10 @@
 *.sqlite
 *.sqlite3
 *.db.bak*
+# SQLite WAL sidecars: every test run / running stack leaves these next to the DB,
+# and `*.db` does not match them.
+*.db-wal
+*.db-shm
 *.bak
 
 __pycache__/
@@ -35,6 +39,12 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+# The proof corpus's SQG011 fixtures ARE wheel sources. The packaging rule above
+# matches any directory named `wheels/` — including this one — so a fresh clone would
+# have found no substrate and the corpus would have failed on CI while passing here.
+# Anchored to this one path and deliberately narrow: build output elsewhere stays
+# ignored.
+!/api/tests/fixtures/wheels/
 
 .venv
 venv/

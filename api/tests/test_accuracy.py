@@ -1,8 +1,9 @@
 """Measured accuracy against known answers — the gate that makes "accurate" checkable.
 
 Runs the REAL engine (`app.scan.run_scan`, the same entry point the worker uses) over the
-committed proof corpus and scores it per rule. Only the three network boundaries are
-replayed, from responses recorded on a stated date; all detection logic executes for real.
+committed proof corpus and scores it per rule. Every network boundary the engine has is
+replayed from committed facts (see `tests/replay_facts.py`); all detection logic executes
+for real.
 
 A regression that weakens a rule fails here instead of surfacing later as "your scanner
 missed something". A regression that makes a rule noisier fails here too — precision is
@@ -88,8 +89,10 @@ async def test_fixture_matches_ground_truth(expectation: Expectation):
         )
 
     # Precision: nothing else fires. A false positive on a clean fixture is the failure
-    # that costs user trust fastest.
-    for rule_id in expectation.must_not_find:
+    # that costs user trust fastest. `forbidden` is derived from app.coverage.CAPABILITIES
+    # (every rule not licensed by `must_find`), so a rule added tomorrow is scored here
+    # the day it lands rather than being invisible to a hand-kept list.
+    for rule_id in sorted(expectation.forbidden):
         actual = counts.get(rule_id, 0)
         assert actual == 0, (
             f"{expectation.fixture}: FALSE POSITIVE — {rule_id} produced {actual} finding(s) "
@@ -192,7 +195,16 @@ def test_ground_truth_records_when_it_was_verified():
 
 
 def test_corpus_has_no_stray_directories():
-    """Every fixture directory is declared, so nothing sits unscored."""
+    """Every fixture directory is declared, so nothing sits unscored.
+
+    Mutation fixtures count as declared through the ``mutation`` link — derived from the
+    corpus data rather than a second hand-kept list, which is the whole point of tying
+    them to the fixture they mutate.
+    """
     declared = {e.fixture for e in EXPECTATIONS}
+    declared |= {e.mutation for e in EXPECTATIONS if e.mutation}
     on_disk = {p.name for p in _CORPUS.iterdir() if p.is_dir() and not p.name.startswith(".")}
-    assert on_disk == declared, f"undeclared fixtures: {sorted(on_disk - declared)}"
+    assert on_disk == declared, (
+        f"undeclared fixtures: {sorted(on_disk - declared)}; "
+        f"declared but missing: {sorted(declared - on_disk)}"
+    )

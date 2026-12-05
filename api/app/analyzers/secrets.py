@@ -31,8 +31,8 @@ from app.redaction import (
     mask_secret as _redact,
 )
 
-from .base import Confidence, Evidence, Finding
-from .paths import in_test_path
+from .base import Confidence, Evidence, Finding, Witness
+from .paths import in_test_path, is_doc_path
 
 RULE_ID = "SQG002"
 
@@ -73,11 +73,15 @@ _PEM_BODY = re.compile(r"^[A-Za-z0-9+/]{32,}={0,2}$")
 # Files that are illustrative by nature — examples, templates, docs. A "secret" here
 # is almost always a placeholder showing the expected shape (e.g. .env.example,
 # docker-compose example values, a key snippet in docs), so a distinctive match is
-# surfaced as HIGH/advisory rather than block-eligible.
+# surfaced as HIGH/advisory rather than block-eligible. Documentation extensions are
+# NOT listed here: they come from the shared ``is_doc_path`` vocabulary, because a
+# hand-kept copy of them is exactly how ``.mdx`` was missed (scan #42, 2026-12-02).
+# That produced 111 non-blocking SQG003 documentation findings — the same class of
+# false positive here would have been a blockable secret, which is why this detector
+# shares the vocabulary rather than keeping a fifth copy.
 _EXAMPLE_PATH = re.compile(
     r"(?:^|/)(?:docs?|examples?|samples?)(?:/|$)"
     r"|\.(?:example|sample|dist|template)(?:$|\.)"
-    r"|\.(?:md|markdown|rst|txt)$"
     r"|(?:^|/)\.env\.[^/]*example"
     r"|(?:^|/)\.env(?:\.[^/]*)?\.local$"  # .env.local / .env.production.local — local, gitignored, not a committed leak
     r"|(?:^|/)docker-compose"  # compose files carry local/dev/test config, not real leaks
@@ -341,6 +345,11 @@ def _window(content: str, start: int, end: int) -> str:
 
 
 def _certain(label: str, match: str, path: str, line: int) -> Finding:
+    # A validated provider token is PROVEN because the token's own published format is
+    # the authority: prefix, length and alphabet all checked, and the witness records
+    # the span so a reader can look at the exact line. `token_format` is a proof
+    # substrate, not an inference — it is checked against the provider's rule, not
+    # guessed from context.
     return Finding(
         category="secret",
         confidence=Confidence.CERTAIN,
@@ -352,6 +361,12 @@ def _certain(label: str, match: str, path: str, line: int) -> Finding:
         evidence=Evidence(snippet=f"{label}: {_redact(match)}"),
         tool="regex",
         rule_id=RULE_ID,
+        context_engine="token_format",
+        witness=Witness(
+            kind="source_span",
+            authority=f"{path}:{line}",
+            observed=f"{label} matched its provider's published format",
+        ),
         fix_suggestion="Remove the secret, rotate it, and load it from an environment variable.",
     )
 
@@ -473,7 +488,7 @@ async def check_secrets(diff: str, repo_context: dict) -> List[Finding]:
 
     for path, added in by_file.items():
         in_test = in_test_path(path)
-        in_example = bool(_EXAMPLE_PATH.search(path))
+        in_example = bool(_EXAMPLE_PATH.search(path)) or is_doc_path(path)
         is_rust = path.lower().endswith(".rs")
         in_rust_test_block = False
         for idx, (line, content) in enumerate(added):

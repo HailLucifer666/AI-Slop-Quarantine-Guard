@@ -35,8 +35,15 @@ async def patch_settings(request: Request):
     if "blocked_rules" in body:
         rules = body["blocked_rules"]
         if not isinstance(rules, list) or any(r not in RULE_IDS for r in rules):
+            # The accepted set is printed from the same source that validates it, so the
+            # message cannot claim a range the code does not enforce (it said
+            # "SQG001..SQG007" while five more rules shipped).
             raise HTTPException(
-                status_code=400, detail="blocked_rules must be a subset of SQG001..SQG007"
+                status_code=400,
+                detail=(
+                    "blocked_rules must be a subset of "
+                    + ", ".join(sorted(RULE_IDS))
+                ),
             )
 
     if "retention_days" in body:

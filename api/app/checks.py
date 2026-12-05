@@ -13,7 +13,7 @@ now so that gate is a config change, not a rewrite.
 
 from typing import List, Optional
 
-from .analyzers.base import Confidence, Finding
+from .analyzers.base import Confidence, Finding, VerificationTier
 
 # Most-severe first, so the summary and the 50-annotation cap keep the
 # findings that matter most.
@@ -55,39 +55,58 @@ def determine_conclusion(findings: List[Finding]) -> str:
 
 
 # The ONLY categories that may ever block a merge: SQG001 hallucinated dependency
-# and SQG002 leaked secret. A finding is block-eligible iff it is CERTAIN *and* in
-# this set — the single source of truth, so no analyzer can quietly diverge.
+# and SQG002 leaked secret. A finding is block-eligible iff it is CERTAIN, in this
+# set, AND PROVEN — i.e. it carries a witness (RULE_VERSION 3.0). Confidence alone
+# is not a proof: scan #42's four CERTAIN blocks were all wrong, and none of them
+# could have produced a witness that survived re-checking.
 BLOCKABLE_CATEGORIES = frozenset({"dependency", "secret"})
 
 
-def is_block_eligible(category: str, confidence: Confidence) -> bool:
-    """The canonical block-eligibility invariant (see BLOCKABLE_CATEGORIES)."""
-    return confidence is Confidence.CERTAIN and category in BLOCKABLE_CATEGORIES
+def is_block_eligible(
+    category: str, confidence: Confidence, tier: Optional[VerificationTier] = None
+) -> bool:
+    """The canonical block-eligibility invariant (see BLOCKABLE_CATEGORIES).
+
+    ``tier`` defaults to None for callers that only have a category/confidence view;
+    a REAL finding must pass its tier, and only PROVEN qualifies. Passing None is
+    treated as "not proven" — fail-closed, so a new caller cannot accidentally
+    re-enable blocking on a heuristic.
+    """
+    return (
+        confidence is Confidence.CERTAIN
+        and category in BLOCKABLE_CATEGORIES
+        and tier is VerificationTier.PROVEN
+    )
 
 
 def apply_block_eligibility(findings: List[Finding]) -> List[Finding]:
     """Force every finding's ``block_eligible`` to the canonical invariant.
 
-    Analyzers set the flag themselves today and agree with this; running it as a
-    final pass guards against a future rule mis-setting the flag (e.g. marking an
-    advisory CVE block-eligible). Mutates in place and returns the same list.
+    Runs AFTER ``finalize`` so each finding's tier is already derived. Analyzers do
+    not get a vote: a rule that marks its own output block-eligible cannot keep the
+    flag unless the finding is CERTAIN, in a blockable category, and PROVEN with a
+    witness. Mutates in place and returns the same list.
     """
     for f in findings:
-        f.block_eligible = is_block_eligible(f.category, f.confidence)
+        f.block_eligible = is_block_eligible(f.category, f.confidence, f.tier)
     return findings
 
 
 def dedupe_findings(findings: List[Finding]) -> List[Finding]:
-    """Collapse findings that share ``(file_path, line_start, rule_id)``.
+    """Collapse findings that share ``(source_engine, rule_id, file, line)``.
 
     Two analyzer passes (or a PR diff overlapping a manifest) can surface the same
     rule on the same line twice; keep the highest-confidence copy. First-seen order
     is preserved so the summary stays stable.
+
+    ``source_engine`` is part of the key so an imported SARIF document that names a
+    native rule id cannot delete our own finding on that line — the two are different
+    claims from different engines and both must survive.
     """
     best: dict[tuple, Finding] = {}
     order: list[tuple] = []
     for f in findings:
-        key = (f.file_path, f.line_start, f.rule_id)
+        key = (f.source_engine, f.file_path, f.line_start, f.rule_id)
         current = best.get(key)
         if current is None:
             best[key] = f

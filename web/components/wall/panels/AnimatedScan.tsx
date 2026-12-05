@@ -77,12 +77,12 @@ export function AnimatedScan({
   const failed = status === "failed"
   const done = status === "completed"
   const determinate = !!progress && progress.total > 0
-  // The running phase is the active step (1-based): the backend emits `index` as the
-  // count of analyzers already finished, so the phase being shown is index+1. Driving the
-  // bar, the step number, and the phase label all off `step` keeps them in agreement — the
-  // bar leaves 0 on the first phase and reaches 100% at the final one. min() clamps the
-  // closing `reporting` event (index === total) back to total/total instead of overshooting.
-  const step = determinate ? Math.min(progress!.index + 1, progress!.total) : 0
+  // `index` IS the count of analyzers already finished (1..total), so the step is the
+  // index itself — not index+1. The +1 was correct while the backend emitted the dispatch
+  // slot (0..total-1); it now emits completions (2026-12-02), and adding one showed
+  // "2/8" when one analyzer was done. min() clamps the closing `reporting` event
+  // (index === total) at total/total instead of overshooting.
+  const step = determinate ? Math.min(progress!.index, progress!.total) : 0
   const pct = determinate ? Math.round((step / progress!.total) * 100) : done ? 100 : 0
   const accent = failed ? "var(--sev-certain)" : done ? "var(--accent-green)" : "var(--text)"
 

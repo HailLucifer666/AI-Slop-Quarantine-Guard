@@ -72,6 +72,13 @@ _LANGUAGE_BY_EXT: Dict[str, str] = {
     ".html": "HTML", ".css": "CSS", ".scss": "CSS", ".vue": "Vue", ".svelte": "Svelte",
 }
 
+# Markup and stylesheets are not "code languages this check failed to inspect": a
+# sink detector does not model CSS/XHTML any more than it models JSON, and counting
+# them as uninspected code marked EVERY web repository PARTIAL forever — which is how
+# `fully_covered: false` stops meaning "there is a blind spot". They are still
+# counted and disclosed, just never as a status-changing gap.
+NON_CODE_LANGUAGES = frozenset({"HTML", "CSS"})
+
 # Manifests/lockfiles for ecosystems the Guard cannot parse yet. Listing them lets a
 # scan say "found go.mod, cannot read it" instead of reporting nothing at all.
 #
@@ -133,6 +140,9 @@ class Census:
     # than a version range: even the declared dependency set is unknown. Values are
     # the parser's human-readable reason, consumed by the coverage detail.
     parse_failures: Dict[str, str] = field(default_factory=dict)
+    # Every ingested path, so a rule that reads a specific file family (SQG010:
+    # workflows and container files) can be judged against its own inventory.
+    file_paths: List[str] = field(default_factory=list)
 
     @property
     def ecosystems(self) -> set:
@@ -153,6 +163,7 @@ def take_census(files: Dict[str, str]) -> Census:
     """Inventory languages, manifests and lockfiles in an ingested file map."""
     census = Census(files_total=len(files))
     for path in files:
+        census.file_paths.append(path)
         base = path.rsplit("/", 1)[-1]
         dot = base.rfind(".")
         ext = base[dot:].lower() if dot > 0 else ""
@@ -227,6 +238,11 @@ class RuleCapability:
     # using ranges (npm's default `^1.2.0`) needs its lockfile to resolve, so an
     # ecosystem with a manifest but no lockfile is partial coverage, not full.
     needs_exact_versions: bool = False
+    # Path substrings this rule reads (lowercase). A rule that reads only workflow or
+    # container files must be judged against THOSE files, not against the repo's
+    # languages or ecosystems: a repo with no workflow has nothing for SQG010, and
+    # saying "ran, covered all text files" would be a false clean.
+    paths: frozenset = frozenset()
 
 
 CAPABILITIES: Dict[str, RuleCapability] = {
@@ -271,6 +287,38 @@ CAPABILITIES: Dict[str, RuleCapability] = {
         # Python only, and structurally so: the rewrite is produced by ast.unparse, so
         # there is nothing to offer for a language with no parser here. A JS/TS repo must
         # read `not_run_unsupported` rather than a clean bill of health it never earned.
+        languages=frozenset({"Python"}),
+    ),
+    "SQG010": RuleCapability(
+        "SQG010", "Unresolved CI/container refs",
+        # Only checks that read these families. A repo with no workflow or container
+        # file reads `not_applicable`, not a clean pass over text it never looked at.
+        paths=frozenset({".github/workflows/", "dockerfile", "docker-compose"}),
+    ),
+    "SQG011": RuleCapability(
+        "SQG011", "Hallucinated SDK symbols",
+        # Python only, structurally: the surface is compared against the imports and
+        # keyword arguments in Python source. An exact pin is also required, but the
+        # analyzer reports that itself — a repo with Python and no lockfile must read
+        # PARTIAL (it has imports nobody could resolve), not `not_applicable`, which
+        # would say there was nothing here to check.
+        languages=frozenset({"Python"}),
+    ),
+    "SQG012": RuleCapability(
+        "SQG012", "Broken local imports",
+        # Python only: the module table is built from Python files. A repo with no
+        # Python has no local imports to resolve.
+        languages=frozenset({"Python"}),
+    ),
+    "SQG013": RuleCapability(
+        "SQG013", "Vacuous tests",
+        # Reads test files ONLY. A repo with no test file has nothing for this check,
+        # and `not_applicable` is the honest row — not a clean pass over code it never
+        # opened.
+        paths=frozenset({"test_", "tests/", "_test."}),
+    ),
+    "SQG014": RuleCapability(
+        "SQG014", "Silently discarded errors",
         languages=frozenset({"Python"}),
     ),
 }
@@ -356,6 +404,21 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
 
     coverage = RuleCoverage(rule_id, cap.title, RAN)
 
+    if cap.paths:
+        matches = [
+            path for path in census.file_paths
+            if any(pattern in path.replace("\\", "/").lower() for pattern in cap.paths)
+        ]
+        if not matches:
+            coverage.status = NOT_APPLICABLE
+            coverage.detail = (
+                "no file this check reads was found (it reads "
+                + ", ".join(sorted(cap.paths)) + ")"
+            )
+            return coverage
+        coverage.covered = [f"{len(matches)} matching file(s)"]
+        return coverage
+
     if cap.language_independent:
         coverage.covered = [f"all text files ({census.files_total})"]
         if census.files_total == 0:
@@ -366,7 +429,12 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
     if cap.languages:
         coverage.covered = _describe_languages(census, cap.languages)
         uncovered = {
-            lang: n for lang, n in census.language_files.items() if lang not in cap.languages
+            lang: n
+            for lang, n in census.language_files.items()
+            if lang not in cap.languages and lang not in NON_CODE_LANGUAGES
+        }
+        assets = {
+            lang: n for lang, n in census.language_files.items() if lang in NON_CODE_LANGUAGES
         }
         coverage.not_covered = [
             f"{lang} ({n} files)" for lang, n in sorted(uncovered.items(), key=lambda kv: -kv[1])
@@ -380,6 +448,11 @@ def plan_rule(rule_id: str, census: Census) -> RuleCoverage:
         elif coverage.not_covered:
             coverage.status = PARTIAL
             coverage.detail = "other languages in this repository were not inspected by this check"
+        elif assets:
+            # Disclosed, not a gap: markup/stylesheet files hold no sink this check models.
+            coverage.detail = (
+                f"{sum(assets.values())} markup/stylesheet file(s) were outside this check's scope"
+            )
         return coverage
 
     if cap.ecosystems:

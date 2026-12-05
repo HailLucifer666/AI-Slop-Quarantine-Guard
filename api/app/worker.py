@@ -10,6 +10,7 @@ Run with: python -m app.worker
 import asyncio
 import json
 import logging
+import signal
 import os
 import time
 from typing import Optional
@@ -24,7 +25,13 @@ from app.analyzers.sast import check_sast
 from app.analyzers.licenses import check_licenses
 from app.analyzers.typosquat import check_typosquat
 from app.analyzers.simplify import check_simplify
+from app.analyzers.sdk_hallucinations import check_sdk_hallucinations
+from app.analyzers.local_imports import check_local_imports
+from app.analyzers.test_quality import check_test_quality
+from app.analyzers.error_paths import check_error_paths
 from app.cache import cached_existence, cached_license, cached_osv_batch, cached_registry_created
+from app.registries import check_action_ref, verify_oci_tag
+from app.sdk_index import fetch_sdk_surface
 from app.analyzers.base import CoverageIssue, finalize
 from app.redaction import configure_redacting_logging, sanitize_url_origin
 from app.checks import (
@@ -35,12 +42,12 @@ from app.checks import (
     format_check_run_summary,
     would_block_findings,
 )
-from app.config import settings
+from app.config import assert_server_entrypoint, settings
 from app.coverage import (
     CAPABILITIES,
     ERRORED,
     NOT_RUN_DISABLED,
-    NOT_RUN_UNSUPPORTED,
+    NOT_APPLICABLE,
     TIMED_OUT,
     RuleCoverage,
     note_analyzer_issues,
@@ -49,11 +56,17 @@ from app.coverage import (
     summarize,
     take_census,
 )
+from app.analyzers.ast_ctx import BoundedAstCache
+from app.analyzers.supply_chain import check_supply_chain
+from app.db.session import init_db
 from app.diff import parse_diff
 from app.engines import probe_all_cached, rules_missing_an_engine
+from app.manifests import collect_workspace_names
 from app.gate import CONCLUSION, UNVERIFIED_DIFF_SUMMARY, GateInput, Verdict, conclusion_for
 from app.github_auth import get_installation_token
 from app.github_client import (
+    fetch_file_content,
+    fetch_pr_file_bundle,
     MAX_REVIEW_COMMENTS,
     create_check_run,
     create_review,
@@ -185,6 +198,30 @@ async def analyze_pr(repo: str, pr_number: int, head_sha: str, installation_id: 
         raise
 
 
+def _added_lines_by_file(added) -> dict[str, list[tuple[int, str]]]:
+    """Group parse_diff output into {path: [(line, content)]} for the analyzers."""
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for path, line, content in added:
+        grouped.setdefault(path, []).append((line, content))
+    return grouped
+
+
+def _bundle_first_fetcher(bundle, repo: str, head_sha: str, token: str):
+    """fetch_file that answers from the bundle, then falls back to one API call.
+
+    The bundle already holds every changed file plus ancestor manifests, so the
+    common path costs nothing. Anything else (a sibling .npmrc, a workspace root the
+    diff did not touch) is fetched once rather than treated as absent.
+    """
+    async def _fetch(path: str):
+        normalized = path.replace("\\", "/")
+        if normalized in bundle.files:
+            return bundle.files[normalized]
+        return await fetch_file_content(repo, normalized, head_sha, token)
+
+    return _fetch
+
+
 async def _run_pr_analysis(
     repo: str, pr_number: int, head_sha: str, token: str, check_run_id: Optional[int]
 ) -> dict:
@@ -208,12 +245,29 @@ async def _run_pr_analysis(
     for file_path, _line, _content in added:
         files[file_path] = files.get(file_path, 0) + 1
 
-    # check_exists injected so SQG001 uses the Redis-cached registry lookup;
-    # created_fn likewise for SQG007's established-package gate (ADR-025).
+    # Read the changed files (and their ancestor manifests) at head_sha, bounded.
+    # Before this, PR analysis had NO file content: every analyzer saw only the
+    # diff's own lines, so a rule that needs the surrounding file silently used its
+    # weakest path, and the census below was built from empty strings — which made
+    # every touched manifest look unparseable and forced its rules to PARTIAL
+    # (2026-12-02). Unfetched paths are recorded, not ignored.
+    bundle = await fetch_pr_file_bundle(repo, head_sha, list(files), token)
     repo_context = {
         "repo": repo, "head_sha": head_sha, "token": token,
         "check_exists": cached_existence,
         "created_fn": cached_registry_created,
+        "verify_action_ref": check_action_ref,
+        "verify_oci_tag": verify_oci_tag,
+        "fetch_sdk_surface": fetch_sdk_surface,
+        # Same inputs a whole-repo scan gets, so the two paths cannot disagree about
+        # what a rule can see.
+        "files": bundle.files,
+        "ast_cache": BoundedAstCache(
+            settings.scan_ast_cache_entries, settings.scan_ast_cache_bytes
+        ),
+        "workspace_names": collect_workspace_names(bundle.files),
+        "fetch_file": _bundle_first_fetcher(bundle, repo, head_sha, token),
+        "added_by_file": _added_lines_by_file(added),
         "mode": "pr",
     }
     disabled = settings.disabled_analyzer_ids
@@ -227,10 +281,24 @@ async def _run_pr_analysis(
         ("SQG005", lambda ctx: check_licenses(diff_text, ctx, fetch_license=cached_license)),
         ("SQG007", lambda ctx: check_typosquat(diff_text, ctx)),
         ("SQG009", lambda ctx: check_simplify(diff_text, ctx)),
+        ("SQG010", lambda ctx: check_supply_chain(diff_text, ctx)),
+        ("SQG011", lambda ctx: check_sdk_hallucinations(diff_text, ctx)),
+        ("SQG012", lambda ctx: check_local_imports(diff_text, ctx)),
+        ("SQG013", lambda ctx: check_test_quality(diff_text, ctx)),
+        ("SQG014", lambda ctx: check_error_paths(diff_text, ctx)),
     ]
     # Coverage over the files this PR touched, so the check run can say which rules
     # actually inspected the change instead of implying all of them did.
-    census = take_census({path: "" for path in files})
+    # Census over what was actually READ. Building it from `{path: ""}` (the old
+    # shape) failed every manifest parse on empty content, marking manifest-backed
+    # rules PARTIAL on ordinary PRs.
+    census = take_census(bundle.files)
+    if bundle.unread:
+        logger.warning(
+            "%s path(s) in %s#%s could not be read at %s: %s",
+            len(bundle.unread), repo, pr_number, head_sha,
+            ", ".join(sorted(bundle.unread)[:5]),
+        )
 
     findings = []
     coverages: list[RuleCoverage] = []
@@ -243,7 +311,7 @@ async def _run_pr_analysis(
             continue
 
         coverage = plan_rule(rule_id, census)
-        if not coverage.covered and coverage.status == NOT_RUN_UNSUPPORTED:
+        if not coverage.covered and coverage.status == NOT_APPLICABLE:
             coverages.append(coverage)
             continue
 
@@ -420,7 +488,7 @@ async def _heartbeat_loop(scan_id: int) -> None:
 
 
 async def handle_scan_job(job: dict) -> None:
-    """Run a whole-repo scan end-to-end: ingest → 6 analyzers → persist analytics.
+    """Run a whole-repo scan end-to-end: ingest → analyzers → persist analytics.
 
     Any failure is recorded on the row with a reason — a scan never silently dies
     (the product's "never lie / fail-safe" promise applies to our own pipeline too).
@@ -571,6 +639,59 @@ def _decode_job(raw: object) -> Optional[dict]:
     return job if isinstance(job, dict) else None
 
 
+def install_shutdown_handlers(stop) -> None:
+    """Turn SIGTERM/SIGINT into "finish the current job, then stop".
+
+    The default disposition kills the process mid-write. A container sends SIGTERM and
+    waits, so abandoning a scan there means the leased row is recovered as failed later
+    and the work is simply lost. Setting an event lets the loop ack the job it is
+    holding before it exits.
+
+    Windows has no `loop.add_signal_handler`, hence the `signal.signal` fallback that
+    hops back to the loop thread. Both paths are exercised by the tests.
+    """
+    loop = asyncio.get_running_loop()
+
+    def _stop(signame: str) -> None:
+        if not stop.is_set():
+            logger.info("%s received — finishing the current job, then stopping", signame)
+            stop.set()
+
+    for name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, _stop, name)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                def _fallback(_signum, _frame, _name: str = name) -> None:
+                    loop.call_soon_threadsafe(_stop, _name)
+
+                signal.signal(sig, _fallback)
+            except (ValueError, OSError):
+                # A non-main thread cannot install signal handlers; the process still
+                # runs, it just cannot be asked to stop gracefully. Say nothing here —
+                # the caller logs its own startup state.
+                pass
+
+
+async def _drain_outbox() -> list:
+    """One dispatch pass over the outbox, in its own session.
+
+    Defined here rather than inline so the loop body stays readable and so a test can
+    drive exactly one pass without starting the consumer.
+    """
+    from app import store as store_module
+    from app.outbox import dispatch_outbox_once
+
+    # `store.async_session` is the single seam tests replace (see api_security); an
+    # import straight from app.db.session would sidestep it and make this pass a
+    # production DB session in a test that believed it was isolated.
+    async with store_module.async_session() as session:
+        return await dispatch_outbox_once(session)
+
+
 async def run_worker() -> None:
     """Consume both queues forever: PR webhooks → analyze_pr, scan jobs → handle_scan_job.
 
@@ -580,6 +701,32 @@ async def run_worker() -> None:
     sitting in the processing list, recovered on the next startup, instead of the
     old plain BRPOP which discarded the job from Redis the instant it was popped.
     """
+    # Create/migrate the schema before touching any table. The API normally starts
+    # first, but a worker-only start (run_worker_supervised.bat, a container with one
+    # process per worker) previously found no tables at all and failed every job.
+    assert_server_entrypoint("the worker")
+    await init_db()
+
+    # Refuse to run a tenant-mode worker whose read paths are not tenant-scoped, and
+    # warn loudly when the database cannot enforce the isolation being claimed.
+    from app.tenants import verify_rls_posture, verify_tenant_wiring
+
+    wiring_warning = verify_tenant_wiring()
+    if wiring_warning:
+        logger.warning("hosted-mode warning: %s", wiring_warning)
+    posture_warning = await verify_rls_posture()
+    if posture_warning:
+        logger.warning("rls posture: %s", posture_warning)
+
+    # The worker is cross-tenant by construction (it completes scans without knowing
+    # whose they are), so on PostgreSQL it needs a role that can see across tenants.
+    # Refusing here beats completing every scan invisibly.
+    from app import store as _store
+    from app.tenants import assert_worker_can_cross_tenants
+
+    async with _store.async_session() as session:
+        await assert_worker_can_cross_tenants(session)
+
     await _recover_startup_state()
 
     logger.info("worker started, consuming %s + %s", WEBHOOK_QUEUE_KEY, SCAN_QUEUE_KEY)
@@ -592,10 +739,13 @@ async def run_worker() -> None:
             sanitize_url_origin(settings.redis_url),
         )
 
+    stop = asyncio.Event()
+    install_shutdown_handlers(stop)
+
     consecutive_failures = 0
     was_down = False
     last_liveness = 0.0
-    while True:
+    while not stop.is_set():
         try:
             # Prove the worker is alive even while idle, so /api/health can tell
             # "nothing to do" apart from "process is gone".
@@ -606,6 +756,23 @@ async def run_worker() -> None:
                     await touch_worker_heartbeat()
                 except Exception:  # noqa: BLE001 — liveness reporting must not stop work
                     logger.debug("worker liveness stamp dropped")
+
+            if stop.is_set():
+                # The signal arrived while the previous job was finishing; do not
+                # reserve a NEW job we would then abandon.
+                break
+
+            # Outbox: deliver anything a committed scan owes. Its own try/except, so a
+            # receiver that hangs, a handler that raises, or a DB hiccup in the claim
+            # cannot kill the queue consumer. Rows are retried on their own backoff.
+            try:
+                for outcome in await _drain_outbox():
+                    logger.info(
+                        "outbox %s row=%s: %s",
+                        outcome.topic, outcome.row_id, outcome.detail,
+                    )
+            except Exception:  # noqa: BLE001 — never let dispatch stop consumption
+                logger.warning("outbox dispatch pass failed; retrying next loop", exc_info=True)
 
             key, processing_key, raw = await _poll_for_job()
         except RedisUnavailable:

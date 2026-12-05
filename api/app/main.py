@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import settings
+from app.config import assert_server_entrypoint, settings
 from app.db.session import init_db
 from app.health_router import router as health_router
 from app.queue import already_seen, enqueue_webhook_delivery, ping_redis, release_delivery
@@ -22,6 +22,8 @@ from app.redaction import configure_redacting_logging
 from app.scans_router import router as scans_router
 from app.crew_router import router as crew_router
 from app.audit_router import router as audit_router
+from app.dismissals_router import router as dismissals_router
+from app.tenants_router import router as tenants_router
 from app.settings_router import router as settings_router
 from app.security import verify_github_signature
 from app.store import reconcile_stale_scans
@@ -33,6 +35,10 @@ from app.store import reconcile_stale_scans
 configure_redacting_logging()
 
 logger = logging.getLogger(__name__)
+
+# The CLI marker skips server-secret requirements; a server that inherited it must
+# not start. Failing here is the difference between a refused deploy and an open API.
+assert_server_entrypoint("the API")
 
 # The cap exists so an unauthenticated request cannot make the API buffer a multi-GB
 # body before the signature check even runs. It is set to GitHub's own documented
@@ -85,6 +91,20 @@ async def _reconcile_loop() -> None:
 async def lifespan(_app: FastAPI):
     """Create tables on startup so the scan API + worker have somewhere to write."""
     await init_db()
+    # Tenant mode claims an isolation guarantee; check the claim before serving, and
+    # refuse to start on an unwired read path (see tenants.verify_tenant_wiring).
+    from app.tenants import verify_rls_posture, verify_tenant_wiring
+
+    warning = verify_tenant_wiring()
+    if warning:
+        logger.warning("hosted-mode warning: %s", warning)
+    # The dialect is not the guarantee. Ask the catalog whether the policies are actually
+    # enforced, and say so loudly when the deployment claims isolation it does not have —
+    # or when 0003's forced RLS is on while TENANT_MODE is off, which makes a
+    # single-install PostgreSQL unable to read or write scans at all.
+    posture_warning = await verify_rls_posture()
+    if posture_warning:
+        logger.warning("rls posture: %s", posture_warning)
     # Clear anything already stranded by a past worker crash before serving traffic,
     # so the dashboard doesn't open on a stuck "running" scan.
     try:
@@ -116,9 +136,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from app.observability import init_tracing  # noqa: E402 — startup wiring, one call
+
+if init_tracing():
+    import logging as _logging
+    _logging.getLogger("main").info("OpenTelemetry tracing enabled")
+else:
+    import logging as _logging
+    _logging.getLogger("main").info(
+        "OpenTelemetry SDK not installed; tracing is off (this is stated, not hidden)"
+    )
+
 app.include_router(scans_router)
 app.include_router(crew_router)
 app.include_router(audit_router)
+app.include_router(dismissals_router)
+app.include_router(tenants_router)
 app.include_router(settings_router)
 app.include_router(health_router)
 

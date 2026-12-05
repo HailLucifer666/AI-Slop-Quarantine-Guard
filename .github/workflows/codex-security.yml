@@ -11,6 +11,9 @@ on:
 
 # Manual scans can be re-run; don't pile up concurrent LLM-driven scans burning
 # the operator's API budget.
+permissions:
+  contents: read
+
 concurrency:
   group: codex-security-${{ github.ref }}
   cancel-in-progress: true
@@ -35,6 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # The vendor requires Node 22.13+ within 22.x (or 24.x/26.x). Don't assume
       # the runner's default Node satisfies that — pin it.

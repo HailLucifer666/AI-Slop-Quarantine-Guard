@@ -24,6 +24,17 @@ export const CHECKS: Record<string, CheckMeta> = {
   // SQG008 is specified but not built, so it is deliberately absent rather than shown
   // as a check that always finds nothing.
   SQG009: { id: "SQG009", name: "Longer than it needs to be", blurb: "Several lines of code that one equivalent line replaces. Each finding shows the shorter version, worked out from the code itself. Python only, advisory.", blockEligible: false, severity: "medium" },
+  // SQG010-SQG014 shipped AFTER this catalogue was written and were never added, so the
+  // dashboard counted their findings in the total and showed them in no breakdown. Kept
+  // in sync with `app.coverage.CAPABILITIES` by name — the backend list is derived, this
+  // one cannot be (a different language at build time), so it is the one place that
+  // needs a human when a rule lands. `test_rule_catalog_matches_capabilities` in the
+  // backend pins the SET so a missing entry fails CI instead of vanishing from a chart.
+  SQG010: { id: "SQG010", name: "Unresolved ref", blurb: "A CI action or container image tag that its registry answers 404 for — the reference does not exist. Proven when the registry answered.", blockEligible: false, severity: "high" },
+  SQG011: { id: "SQG011", name: "Invented API", blurb: "A symbol or keyword argument the pinned SDK does not declare — code that would raise ImportError or TypeError. Read from the exact pinned wheel, never executed.", blockEligible: false, severity: "certain" },
+  SQG012: { id: "SQG012", name: "Broken local import", blurb: "An import of a name nothing in this repository declares — usually a rename or delete that left the old name behind.", blockEligible: false, severity: "high" },
+  SQG013: { id: "SQG013", name: "Vacuous test", blurb: "A test that calls code and asserts nothing, so it passes whatever the code does.", blockEligible: false, severity: "medium" },
+  SQG014: { id: "SQG014", name: "Swallowed error", blurb: "An error handler whose entire body does nothing — the failure is discarded and nobody can see why.", blockEligible: false, severity: "medium" },
 }
 
 /**
